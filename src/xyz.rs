@@ -28,7 +28,7 @@ impl Xyz {
 
         let comment = lines[1].to_string();
 
-        let mut atoms = Vec::new();
+        let mut atoms = Vec::with_capacity(lines.len() - 2);
         for (i, line) in lines.iter().enumerate() {
             if i < 2 || line.trim().is_empty() {
                 continue;
