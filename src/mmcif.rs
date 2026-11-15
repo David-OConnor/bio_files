@@ -211,7 +211,7 @@ impl MmCif {
                 let c_res = col("_atom_site.label_comp_id")?;
                 let c_chain = col("_atom_site.label_asym_id")?;
                 let c_res_sn = col("_atom_site.label_seq_id")?;
-                let c_occ = col("_atom_site.occupancy")?;
+                let c_occ = headers.iter().position(|h| *h == "_atom_site.occupancy");
 
                 let atom_loop_end = (i..n)
                     .find(|&row_i| {
@@ -296,9 +296,9 @@ impl MmCif {
                         AtomTypeInRes::from_str(atom_name).ok()
                     };
 
-                    let occ = match fields[c_occ] {
-                        "?" | "." => None,
-                        v => v.parse().ok(),
+                    let occupancy = match c_occ {
+                        Some(col) => fields[col].parse().ok(),
+                        None => Some(1.0),
                     };
 
                     atoms.push(AtomGeneric {
@@ -306,7 +306,7 @@ impl MmCif {
                         posit: Vec3::new(x, y, z),
                         element,
                         type_in_res,
-                        occupancy: occ,
+                        occupancy,
                         hetero,
                         alt_conformation_id,
                         ..Default::default()
