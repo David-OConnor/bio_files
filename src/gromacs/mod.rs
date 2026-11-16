@@ -32,7 +32,6 @@ pub mod rtp;
 pub mod solvate;
 pub mod top_parse;
 pub mod topology;
-pub mod trr;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -49,10 +48,10 @@ pub use rtp::Rtp;
 use solvate::Solvent;
 pub use top_parse::GromacsTopology;
 pub use topology::MoleculeTopology;
-use trr::read_trr;
 
 use crate::{
     AtomGeneric, BondGeneric, FrameSlice, md_out::create_run_dir, md_params::ForceFieldParams,
+    trr::read_trr,
 };
 
 pub(in crate::gromacs) const GRO_NAME: &str = "conf.gro";

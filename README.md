@@ -31,7 +31,7 @@ Note: Install the pip version with `pip install biology-files` due to a name con
 - EDR (GROMACS energy output)
 - ORCA input and output files (quantum chemistry; HF, DFT etc)
 - TRR (MD trajectories)
-- XTC: If [MDTraj](https://www.mdtraj.org/1.9.8.dev0/index.html) is installed. (MD trajectories, compressed)
+- XTC (MD trajectories, compressed)
   DCD (MD trajectories)
 
 ### Planned:
@@ -460,17 +460,21 @@ fn load() {
 ## MD trajectories example
 
 ```rust
-use bio_files::dcd::DcdTrajectory;
+use bio_files::{
+    FrameSlice,
+    dcd::DcdTrajectory,
+    xtc::{read_xtc, write_xtc},
+};
 
 fn main() {
     let path_dcd = Path::new("traj.dcd");
-    let path_xtc = Path::new("traj.xtc.rs");
+    let path_xtc = Path::new("traj.xtc");
     // Or TRR
 
     // Load trajectory files:
     let traj = DcdTrajectory::load(path_dcd).unwrap();
-    // Or, if you have MDTraj installed, load XTC files:
-    let traj = DcdTrajectory::load_xtc(path_xtc).unwrap();
+    // Or load XTC frames:
+    let frames = read_xtc(path_xtc, FrameSlice::Time { start: None, end: None }).unwrap();
 
     for frame in &traj.frames {
         println!("Time: {} unit cell: {:?}", frame.time, frame.unit_cell);
@@ -482,7 +486,7 @@ fn main() {
 
     // To save:
     traj.save(path_dcd).unwrap();
-    traj.save_xtc(path_xtc).unwrap();
+    write_xtc(path_xtc, &traj.frames).unwrap();
 }
 ```
 

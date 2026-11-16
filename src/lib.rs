@@ -33,6 +33,7 @@ pub mod inpcrd;
 mod mmcif_aux;
 pub mod mol_templates;
 pub mod prmtop;
+pub mod trr;
 pub mod xtb;
 pub mod xtc;
 pub mod xyz;
@@ -525,6 +526,15 @@ impl FrameSlice {
 
                 i >= s && end.is_none_or(|e| i <= e) && (i - s) % step.max(1) == 0
             }
+        }
+    }
+
+    /// Whether frame index `i` and all after it are past this slice's end. Always false for
+    /// time slices, as time may not increase monotonically, e.g. in concatenated trajectories.
+    pub fn past_end(&self, i: usize) -> bool {
+        match *self {
+            Self::Time { .. } => false,
+            Self::Index { end, .. } => end.is_some_and(|e| i > e),
         }
     }
 }

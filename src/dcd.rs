@@ -12,14 +12,27 @@ use lin_alg::f32::Vec3;
 
 use crate::FrameSlice;
 
-/// Stored directly in the DCD file header.d
+/// The AKMA time unit, in fs. DCD headers store the timestep (DELTA) in this unit; this is
+/// CHARMM's convention, which NAMD, OpenMM, and MDAnalysis follow.
+const AKMA_FS: f64 = 48.888_212_9;
+
+/// Stored directly in the DCD file header.
 pub struct DcdMetadata {
     pub num_atoms: usize,
     pub num_frames: usize,
     pub start_step: f32,
     pub save_interval_steps: usize,
+    /// Time between frames, in ps. 0 if the file has no timestep.
     pub dt: f32,
+    /// ps.
     pub end_time: f32,
+}
+
+/// The timestep (DELTA) at its standard offset in the header record, in fs.
+fn read_delta_fs(hdr: &[u8]) -> f64 {
+    let delta = f32::from_le_bytes(hdr[4 + 36..4 + 40].try_into().unwrap());
+
+    f64::from(delta) * AKMA_FS
 }
 
 impl DcdMetadata {
@@ -42,7 +55,7 @@ impl DcdMetadata {
         let num_frames = icntrl[0] as usize;
         let istart = icntrl[1] as f64;
         let nsavc = icntrl[2] as f64;
-        let delta = f32::from_le_bytes(hdr[4 + 36..4 + 40].try_into().unwrap());
+        let delta_ps = read_delta_fs(&hdr) / 1_000.;
 
         skip_title_record(&mut r)?;
 
@@ -58,7 +71,7 @@ impl DcdMetadata {
         let end_time = if num_frames == 0 {
             0.0
         } else {
-            ((istart + (num_frames as f64 - 1.0) * nsavc) * delta as f64) as f32
+            ((istart + (num_frames as f64 - 1.0) * nsavc) * delta_ps) as f32
         };
 
         Ok(Self {
@@ -66,7 +79,7 @@ impl DcdMetadata {
             num_frames,
             start_step: istart as f32,
             save_interval_steps: nsavc as usize,
-            dt: delta,
+            dt: (nsavc * delta_ps) as f32,
             end_time,
         })
     }
@@ -152,8 +165,8 @@ impl DcdTrajectory {
 ///
 /// For `FrameSlice::Time`, frames whose time (ps) falls outside `[start, end]`
 /// are skipped.  For `FrameSlice::Index`, frames whose 0-based index falls
-/// outside `[start, end]`, or off the `step` stride, are skipped.  In both cases skipping is done by
-/// seeking past the coordinate blocks, so only matching frames are decoded.
+/// outside `[start, end]`, or off the `step` stride, are skipped. Frames are fixed-size, and
+/// times are implicit, so we seek directly to each matching frame.
 /// Use `None` for either bound to leave that end open.
 ///
 /// Returns `Ok(Vec::new())` for an empty file.
@@ -177,7 +190,7 @@ pub fn read_dcd(path: &Path, slice: FrameSlice) -> io::Result<Vec<DcdFrame>> {
     let istart = icntrl[1] as f64;
     let nsavc = icntrl[2] as f64;
     let has_unitcell = icntrl[19] != 0 && icntrl[10] != 0;
-    let delta = f32::from_le_bytes(hdr[4 + 36..4 + 40].try_into().unwrap()) as f64;
+    let delta_fs = read_delta_fs(&hdr);
 
     skip_title_record(&mut r)?;
 
@@ -190,7 +203,13 @@ pub fn read_dcd(path: &Path, slice: FrameSlice) -> io::Result<Vec<DcdFrame>> {
     }
     let n_atoms = i32::from_le_bytes(natom_block[0..4].try_into().unwrap()) as usize;
 
-    let mut frames = Vec::with_capacity(nset_total);
+    // Each record is its payload, bracketed by 4-byte lengths.
+    let data_start = r.stream_position()?;
+    let unit_cell_size = if has_unitcell { 4 + 48 + 4 } else { 0 };
+    let frame_size = unit_cell_size + 3 * (8 + 4 * n_atoms as u64);
+    let mut pos = data_start;
+
+    let mut frames = Vec::new();
     let mut unit_cell = DcdUnitCell {
         bounds_low: Vec3 {
             x: 0.,
@@ -205,20 +224,20 @@ pub fn read_dcd(path: &Path, slice: FrameSlice) -> io::Result<Vec<DcdFrame>> {
     };
 
     for i in 0..nset_total {
-        let time = (istart + (i as f64) * nsavc) * delta;
-        if !slice.contains(i, time) {
-            // Seek past unit cell record if present.
-            if has_unitcell {
-                let len = read_u32_le(&mut r)?;
-                r.seek(SeekFrom::Current(len as i64 + 4))?;
-            }
-            // Seek past X, Y, Z records.
-            for _ in 0..3 {
-                let len = read_u32_le(&mut r)?;
-                r.seek(SeekFrom::Current(len as i64 + 4))?;
-            }
+        if slice.past_end(i) {
+            break;
+        }
+
+        let time = (istart + (i as f64) * nsavc) * delta_fs;
+        // Slices are in ps.
+        if !slice.contains(i, time / 1_000.) {
             continue;
         }
+
+        // Relative, so the read buffer is kept when the frame is already in it.
+        let frame_start = data_start + i as u64 * frame_size;
+        r.seek_relative((frame_start - pos) as i64)?;
+        pos = frame_start + frame_size;
 
         if has_unitcell {
             unit_cell = read_unit_cell_record(&mut r)?;
@@ -267,8 +286,8 @@ pub fn read_dcd(path: &Path, slice: FrameSlice) -> io::Result<Vec<DcdFrame>> {
 ///
 /// DCD stores times implicitly via `istart`, `nsavc`, and `delta` in the header
 /// (unlike TRR which embeds a timestamp per frame).  For newly created files
-/// `istart = 0`, `nsavc = 1`, and `delta` is derived from the first two frames'
-/// time difference so that frame times round-trip correctly.
+/// `nsavc = 1`, `delta` is the first two frames' time difference in AKMA units, and `istart`
+/// offsets the first frame's time, so that frame times round-trip correctly.
 pub fn write_dcd(path: &Path, frames: &[DcdFrame]) -> io::Result<()> {
     if frames.is_empty() {
         return Ok(());
@@ -296,10 +315,23 @@ pub fn write_dcd(path: &Path, frames: &[DcdFrame]) -> io::Result<()> {
     if file_len == 0 {
         // New file: write CORD header, title, and NATOM.
         let nsets = frames.len() as i32;
-        let delta: f32 = if frames.len() >= 2 {
-            (frames[1].time - frames[0].time) as f32
+        let interval_fs = if frames.len() >= 2 {
+            frames[1].time - frames[0].time
         } else {
             0.0
+        };
+        let delta = (interval_fs / AKMA_FS) as f32;
+
+        // Times are multiples of the interval from 0, so only offset by whole frames.
+        let istart = if interval_fs > 0. {
+            let n = frames[0].time / interval_fs;
+            if (n - n.round()).abs() < 1e-3 {
+                n.round() as i32
+            } else {
+                0
+            }
+        } else {
+            0
         };
 
         let mut header = Vec::with_capacity(84);
@@ -307,7 +339,7 @@ pub fn write_dcd(path: &Path, frames: &[DcdFrame]) -> io::Result<()> {
 
         let mut icntrl = [0i32; 20];
         icntrl[0] = nsets;
-        icntrl[1] = 0; // istart
+        icntrl[1] = istart;
         icntrl[2] = 1; // nsavc
         // icntrl[10] = 1: extra block present (unit cell); icntrl[19] = 1: has unit cell.
         icntrl[10] = 1;
