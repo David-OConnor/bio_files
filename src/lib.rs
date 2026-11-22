@@ -216,6 +216,8 @@ pub struct AtomGeneric {
     pub serial_number: u32,
     pub posit: Vec3,
     pub element: Element,
+    /// Explicit valence, including bonds to implicit hydrogens.
+    pub explicit_valence: Option<u8>,
     /// This identifier will be unique within a given residue. For example, within an
     /// amino acid on a protein. Different residues will have different sets of these.
     /// e.g. "CG1", "CA", "O", "C", "HA", "CD", "C9" etc.

@@ -313,10 +313,17 @@ fn parse_v2000_ctab(
     let mut atoms = Vec::with_capacity(n_atoms);
     for (atom_index, line) in lines[first_atom_line..last_atom_line].iter().enumerate() {
         let (x, y, z, element) = parse_v2000_atom_fields(line)?;
+        let explicit_valence = match line.get(48..51).and_then(|field| field.trim().parse().ok()) {
+            Some(15) => Some(0),
+            Some(valence @ 1..=14) => Some(valence),
+            _ => None,
+        };
+
         atoms.push(AtomGeneric {
             serial_number: atom_index as u32 + 1,
             posit: Vec3 { x, y, z },
             element: parse_sdf_element(element)?,
+            explicit_valence,
             hetero: true,
             ..Default::default()
         });
@@ -415,10 +422,21 @@ fn parse_v3000_ctab(lines: &[&str]) -> io::Result<(Vec<AtomGeneric>, Vec<BondGen
             .parse::<f64>()
             .map_err(|_| io::Error::new(ErrorKind::InvalidData, "V3000: bad Z coordinate"))?;
 
+        let explicit_valence = cols
+            .iter()
+            .skip(8)
+            .find_map(|field| field.strip_prefix("VAL="))
+            .and_then(|field| match field.parse::<i16>().ok()? {
+                -1 => Some(0),
+                valence if valence > 0 => u8::try_from(valence).ok(),
+                _ => None,
+            });
+
         atoms.push(AtomGeneric {
             serial_number,
             posit: Vec3 { x, y, z },
             element: parse_sdf_element(element_str)?,
+            explicit_valence,
             hetero: true,
             ..Default::default()
         });
@@ -707,11 +725,21 @@ impl Sdf {
                     let y = atom.posit.y;
                     let z = atom.posit.z;
                     let symbol = atom.element.to_letter();
+                    let valence = match atom.explicit_valence {
+                        None => 0,
+                        Some(0) => 15,
+                        Some(valence @ 1..=14) => valence,
+                        Some(_) => {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidInput,
+                                "Explicit valence is out of range for V2000",
+                            ));
+                        }
+                    };
 
                     writeln!(
                         file,
-                        "{:>10.4}{:>10.4}{:>10.4} {:<2}  0  0  0  0  0  0  0  0  0  0",
-                        x, y, z, symbol
+                        "{x:>10.4}{y:>10.4}{z:>10.4} {symbol:<2}  0  0  0  0  0{valence:>3}  0  0  0  0",
                     )?;
                 }
 
@@ -750,7 +778,7 @@ impl Sdf {
                 writeln!(file, "M  V30 BEGIN ATOM")?;
                 for (i, atom) in self.atoms.iter().enumerate() {
                     // Format: "M  V30 idx elem x y z map_no"
-                    writeln!(
+                    write!(
                         file,
                         "M  V30 {} {} {:.6} {:.6} {:.6} 0",
                         i + 1,
@@ -759,6 +787,11 @@ impl Sdf {
                         atom.posit.y,
                         atom.posit.z,
                     )?;
+                    if let Some(valence) = atom.explicit_valence {
+                        let valence = if valence == 0 { -1 } else { i16::from(valence) };
+                        write!(file, " VAL={valence}")?;
+                    }
+                    writeln!(file)?;
                 }
                 writeln!(file, "M  V30 END ATOM")?;
 

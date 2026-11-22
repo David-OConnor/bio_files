@@ -145,6 +145,7 @@ pub fn load_templates(template_text: &str) -> io::Result<HashMap<String, Templat
                         serial_number: (i as u32) + 1,
                         posit: work.positions[i],
                         element: element_from_z(ar.z),
+                        explicit_valence: None,
                         type_in_res: None,
                         type_in_res_general: Some(ar.name.clone()),
                         force_field_type: Some(ar.ff_type.clone()),
