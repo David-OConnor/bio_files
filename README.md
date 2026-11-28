@@ -32,7 +32,8 @@ Note: Install the pip version with `pip install biology-files` due to a name con
 - ORCA input and output files (quantum chemistry; HF, DFT etc)
 - TRR (MD trajectories)
 - XTC (MD trajectories, compressed)
-  DCD (MD trajectories)
+- DCD (MD trajectories)
+- Molden: Quantum chemistry orbitals and related
 
 ### Planned:
 
