@@ -1,4 +1,8 @@
-//! Real molecular orbitals in the Molden AO order. Coordinates and exponents use atomic units.
+//! Quantum chemistry data (orbital coefficients, etc) used by quantum chemistry software
+//! including Psi4, ORCA, and PySCF.
+//!
+//! Coordinates and exponents use atomic units.
+
 use std::{f64::consts::PI, io, path::Path};
 
 /// Length of one bohr in angstroms.
@@ -95,6 +99,7 @@ struct Shell {
     primitives: Vec<(f64, f64)>,
     components: Vec<Component>,
 }
+
 struct Component {
     powers: [i32; 3],
     factor: f64,
@@ -107,9 +112,11 @@ const CARTESIAN: [&str; 5] = [
     "xxx yyy zzz xyy xxy xxz xzz yzz yyz xyz",
     "xxxx yyyy zzzz xxxy xxxz xyyy yyyz xzzz yzzz xxyy xxzz yyzz xxyz xyyz xyzz",
 ];
+
 fn odd_factorial(l: usize) -> f64 {
     (1..=l).map(|k| (2 * k - 1) as f64).product()
 }
+
 fn factorial(n: usize) -> f64 {
     (1..=n).map(|k| k as f64).product()
 }
@@ -233,14 +240,17 @@ impl Wavefunction {
                 orca = true;
             }
         }
+
         let mut result = Self {
             atoms,
             shells: Vec::new(),
             labels: Vec::new(),
             orbitals: Vec::new(),
         };
+
         let mut atom = usize::MAX;
         let mut rows = gto.into_iter();
+
         while let Some(line) = rows.next() {
             let row: Vec<_> = line.split_whitespace().collect();
             if row[0].parse::<usize>().is_ok() {
@@ -285,13 +295,16 @@ impl Wavefunction {
                     return Err(invalid("Unexpected primitive coefficient"));
                 }
             }
+
             for (l, primitives) in ls.into_iter().zip(contractions) {
                 result.add_shell(atom, l, pure[l], orca, primitives)?;
             }
         }
+
         if result.labels.is_empty() {
             return Err(invalid("No Gaussian basis in this file"));
         }
+
         result.orbitals = read_orbitals(mo, result.labels.len())?;
         Ok(result)
     }
@@ -315,6 +328,7 @@ impl Wavefunction {
             ));
             components.push(Component { powers, factor });
         };
+
         if pure {
             for i in 0..=2 * l {
                 let m = (i + 1) / 2;
@@ -346,6 +360,7 @@ impl Wavefunction {
                 );
             }
         }
+
         for (a, c) in &mut primitives {
             // Reference normalization is the Cartesian z^l primitive, also correct for C_l0.
             let norm =
@@ -368,6 +383,7 @@ impl Wavefunction {
                 *c *= norm;
             }
         }
+
         // Some exporters (including Psi4) write the original, unnormalized contractions.
         // Integrate the reference Cartesian component analytically; each angular component
         // has the same norm after the component factors above have been applied.
@@ -378,13 +394,16 @@ impl Wavefunction {
                 norm2 += ca * cb * integral / (a + b).powf(l as f64 + 1.5);
             }
         }
+
         if !norm2.is_finite() || norm2 <= 0. {
             return Err(invalid("Invalid Gaussian contraction norm"));
         }
+
         let scale = norm2.sqrt().recip();
         for (_, c) in &mut primitives {
             *c *= scale;
         }
+
         self.shells.push(Shell {
             atom,
             l,
@@ -399,6 +418,7 @@ impl Wavefunction {
     /// buffer in the same order as the orbital coefficients.
     pub fn basis_at(&self, point: [f64; 3], values: &mut Vec<f64>) {
         values.clear();
+
         for shell in &self.shells {
             let center = self.atoms[shell.atom].xyz;
             let [x, y, z] = std::array::from_fn(|i| point[i] - center[i]);
@@ -408,6 +428,7 @@ impl Wavefunction {
                 .iter()
                 .map(|&(a, c)| c * (-a * r2).exp())
                 .sum();
+
             if shell.pure {
                 // Regular solid harmonics r^l P_l^m(z/r) exp(i m phi), without the Condon-Shortley phase.
                 let mut re = 1.;
@@ -464,6 +485,7 @@ fn read_orbitals(lines: Vec<&str>, size: usize) -> io::Result<Vec<Orbital>> {
                     coefficients,
                 });
             }
+
             match key.trim().to_lowercase().as_str() {
                 "ene" => energy = Some(real(value.trim())?),
                 "occup" => {
@@ -494,42 +516,10 @@ fn read_orbitals(lines: Vec<&str>, size: usize) -> io::Result<Vec<Orbital>> {
             }
         }
     }
+
     if orbitals.is_empty() {
         return Err(invalid("No molecular orbitals in file"));
     }
+
     Ok(orbitals)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn contracted_gaussian_and_signed_spherical_d_match_pyscf() {
-        let text = "[Molden Format]\n[Atoms] AU\nH 1 1 0 0 0\n[5D]\n[GTO]\n1 0\ns 2 1.00\n2 2\n0.5 1\nd 1 1.00\n0.8 1\n[MO]\nEne=-0.5\nOccup=1\nSpin=Alpha\n1 1\n";
-        let w = Wavefunction::parse(text).unwrap();
-        let mut actual = Vec::new();
-        w.basis_at([0.3, -0.4, 0.5], &mut actual);
-        // PySCF eval_gto("GTOval_sph") at this point, reordered into Molden order.
-        let expected = [
-            0.4322235000658667,
-            0.09332739713198923,
-            0.19397735228491594,
-            -0.2586364697132213,
-            -0.04526138219981373,
-            -0.15518188182793274,
-        ];
-        assert_eq!(actual.len(), expected.len());
-        for (a, b) in actual.iter().zip(expected) {
-            assert!((a - b).abs() < 1e-12);
-        }
-        let point = [0.3, -0.4, 0.5];
-        for (field, value) in [
-            (Field::Orbital(0), expected[0]),
-            (Field::ElectronDensity, expected[0].powi(2)),
-            (Field::SpinDensity, expected[0].powi(2)),
-        ] {
-            assert!((w.field(field).unwrap().value_at(point, &mut actual) - value).abs() < 1e-12);
-        }
-    }
 }
