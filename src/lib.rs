@@ -6,6 +6,7 @@
 
 pub mod mmcif;
 pub mod mol2;
+pub mod molden;
 pub mod pdbqt;
 pub mod pubchem;
 pub mod sdf;
