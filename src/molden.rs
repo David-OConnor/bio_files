@@ -3,10 +3,19 @@
 //!
 //! Coordinates and exponents use atomic units.
 
-use std::{f64::consts::PI, io, path::Path};
+use std::{
+    f64::consts::{PI, SQRT_2},
+    io,
+    path::Path,
+};
 
 /// Length of one bohr in angstroms.
 pub const BOHR_TO_ANGSTROM: f64 = 0.529177210903;
+/// Basis function values below this are treated as zero.
+pub const SCREEN_EPS: f64 = 1e-10;
+/// Components in the largest supported shell (Cartesian g).
+const MAX_COMPONENTS: usize = 15;
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -69,7 +78,58 @@ pub struct OrbitalField<'a> {
     amplitude: bool,
 }
 
-impl OrbitalField<'_> {
+impl<'a> OrbitalField<'a> {
+    /// (Occupation weight, orbital) pairs summed by this field.
+    pub fn orbitals(&self) -> &[(f64, &'a Orbital)] {
+        &self.orbitals
+    }
+
+    /// True for a signed orbital amplitude; false for a weighted sum of squares.
+    pub fn amplitude(&self) -> bool {
+        self.amplitude
+    }
+
+    /// Prepare to evaluate every point of `grid`.
+    pub fn on_grid(&self, grid: Grid) -> GridField<'a> {
+        let w = self.wavefunction;
+        let mut tables: [Vec<f64>; 3] = Default::default();
+        let mut starts = Vec::with_capacity(w.shells.len());
+        let (mut primitive, mut function) = (0, 0);
+        for shell in &w.shells {
+            starts.push((primitive, function));
+            primitive += shell.primitives.len();
+            function += shell.components.len();
+
+            let center = w.atoms[shell.atom].xyz;
+            for (axis, table) in tables.iter_mut().enumerate() {
+                for &(a, _) in &shell.primitives {
+                    table.extend((0..grid.dims[axis]).map(|i| {
+                        let d = grid.coord(axis, i) - center[axis];
+                        (-a * d * d).exp()
+                    }));
+                }
+            }
+        }
+
+        let n = self.orbitals.len();
+        let mut coefficients = vec![0.; function * n];
+        for (o, (_, orbital)) in self.orbitals.iter().enumerate() {
+            for (mu, c) in orbital.coefficients.iter().enumerate() {
+                coefficients[mu * n + o] = *c;
+            }
+        }
+
+        GridField {
+            wavefunction: w,
+            grid,
+            tables,
+            starts,
+            coefficients,
+            weights: self.orbitals.iter().map(|(weight, _)| *weight).collect(),
+            amplitude: self.amplitude,
+        }
+    }
+
     /// Evaluate at Cartesian coordinates in bohr. Densities are in electrons per cubic bohr.
     pub fn value_at(&self, point: [f64; 3], scratch: &mut Vec<f64>) -> f64 {
         self.wavefunction.basis_at(point, scratch);
@@ -92,17 +152,295 @@ impl OrbitalField<'_> {
     }
 }
 
-struct Shell {
-    atom: usize,
-    l: usize,
-    pure: bool,
-    primitives: Vec<(f64, f64)>,
-    components: Vec<Component>,
+/// A contracted Gaussian shell.
+pub struct Shell {
+    pub atom: usize,
+    pub l: usize,
+    pub pure: bool,
+    /// (Exponent, coefficient) pairs. Coefficients include normalization.
+    pub primitives: Vec<(f64, f64)>,
+    /// In orbital coefficient order.
+    pub components: Vec<Component>,
+    /// Squared distance in bohr² beyond which every component is below `SCREEN_EPS`.
+    pub cutoff_r2: f64,
 }
 
-struct Component {
-    powers: [i32; 3],
-    factor: f64,
+pub struct Component {
+    /// Cartesian powers; unused for pure shells.
+    pub powers: [i32; 3],
+    pub factor: f64,
+}
+
+impl Shell {
+    fn radial(&self, r2: f64) -> f64 {
+        self.primitives
+            .iter()
+            .map(|&(a, c)| c * (-a * r2).exp())
+            .sum()
+    }
+
+    /// Angular part of each component at offset `d` from the center, where `r2 = |d|²`.
+    fn angular(&self, [x, y, z]: [f64; 3], r2: f64, out: &mut [f64; MAX_COMPONENTS]) {
+        if !self.pure {
+            for (o, c) in out.iter_mut().zip(&self.components) {
+                let [a, b, d] = c.powers;
+                *o = c.factor * x.powi(a) * y.powi(b) * z.powi(d);
+            }
+            return;
+        }
+
+        // Regular solid harmonics r^l P_l^m(z/r) exp(i m phi), without the Condon-Shortley phase.
+        let mut re = 1.;
+        let mut im = 0.;
+        for m in 0..=self.l {
+            let mut prev = 0.;
+            let mut curr = 1.;
+            for n in m + 1..=self.l {
+                let next = ((2 * n - 1) as f64 * z * curr - (n + m - 1) as f64 * r2 * prev)
+                    / (n - m) as f64;
+                prev = curr;
+                curr = next;
+            }
+            let i = if m == 0 { 0 } else { 2 * m - 1 };
+            out[i] = curr * re * self.components[i].factor;
+            if m > 0 {
+                out[i + 1] = curr * im * self.components[i + 1].factor;
+            }
+            let k = (2 * m + 1) as f64;
+            (re, im) = (k * (x * re - y * im), k * (y * re + x * im));
+        }
+    }
+}
+
+/// Squared radius beyond which every component stays below `SCREEN_EPS`.
+fn cutoff_r2(l: usize, pure: bool, primitives: &[(f64, f64)], components: &[Component]) -> f64 {
+    // |angular| <= bound · r^l. Normalized solid harmonics with our factors stay within √2.
+    let bound = if pure {
+        SQRT_2
+    } else {
+        components.iter().map(|c| c.factor.abs()).fold(0., f64::max)
+    };
+    let envelope = |r: f64| {
+        let radial: f64 = primitives
+            .iter()
+            .map(|&(a, c)| c.abs() * (-a * r * r).exp())
+            .sum();
+        bound * r.powi(l as i32) * radial
+    };
+
+    // Every term decreases past the most diffuse primitive's peak, sqrt(l / 2a).
+    let a_min = primitives.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let mut lo = (l as f64 / (2. * a_min)).sqrt();
+    if envelope(lo) < SCREEN_EPS {
+        return lo * lo;
+    }
+
+    let mut hi = lo.max(1.) * 2.;
+    while envelope(hi) >= SCREEN_EPS {
+        lo = hi;
+        hi *= 2.;
+    }
+    for _ in 0..50 {
+        let mid = 0.5 * (lo + hi);
+        if envelope(mid) >= SCREEN_EPS {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    hi * hi
+}
+
+/// A regular Cartesian grid in bohr. X varies fastest.
+#[derive(Clone, Copy, Debug)]
+pub struct Grid {
+    pub origin: [f64; 3],
+    pub step: [f64; 3],
+    pub dims: [usize; 3],
+}
+
+impl Grid {
+    fn coord(&self, axis: usize, i: usize) -> f64 {
+        self.origin[axis] + self.step[axis] * i as f64
+    }
+}
+
+/// A field prepared for one grid, evaluated an X row at a time. Gaussians factor along the axes,
+/// so exponentials come from per-axis tables; shells beyond their cutoff are skipped per row.
+pub struct GridField<'a> {
+    wavefunction: &'a Wavefunction,
+    grid: Grid,
+    /// `exp(-a (u - c)²)` per primitive along each axis: `tables[axis][primitive * dims[axis] + i]`.
+    tables: [Vec<f64>; 3],
+    /// Per shell: its first primitive in `tables`, and first basis function.
+    starts: Vec<(usize, usize)>,
+    /// Orbital coefficients by basis function: `coefficients[mu * orbitals + o]`.
+    coefficients: Vec<f64>,
+    weights: Vec<f64>,
+    amplitude: bool,
+}
+
+/// Reusable buffers for `GridField::row`; one per thread.
+#[derive(Default)]
+pub struct RowScratch {
+    /// Unscreened basis functions in a block, column-major.
+    basis: Vec<f64>,
+    /// Coefficient rows of the functions in `basis`.
+    coefficients: Vec<f64>,
+    radial: Vec<f64>,
+    orbitals: Vec<f64>,
+}
+
+/// Points per block along a row. Short blocks screen out more functions; long ones keep the
+/// orbital matrix product efficient.
+const BLOCK: usize = 48;
+
+impl GridField<'_> {
+    /// Evaluate X row `j + dims[1] * k` into `out`, which holds `dims[0]` values.
+    pub fn row(&self, row: usize, scratch: &mut RowScratch, out: &mut [f64]) {
+        let [nx, ny, nz] = self.grid.dims;
+        assert!(row < ny * nz && out.len() == nx, "Row outside grid");
+
+        out.fill(0.);
+        if self.weights.is_empty() {
+            return;
+        }
+
+        let (j, k) = (row % ny, row / ny);
+        for (block, out) in out.chunks_mut(BLOCK).enumerate() {
+            self.block(j, k, block * BLOCK, scratch, out);
+        }
+    }
+
+    /// Evaluate `out.len()` points of row (j, k), from X index `start`.
+    fn block(&self, j: usize, k: usize, start: usize, scratch: &mut RowScratch, out: &mut [f64]) {
+        let Grid {
+            origin,
+            step,
+            dims: [nx, ny, nz],
+        } = self.grid;
+        let w = self.wavefunction;
+        let n = self.weights.len();
+        let len = out.len();
+        let end = start + len - 1;
+        let (y, z) = (self.grid.coord(1, j), self.grid.coord(2, k));
+        let mut angular = [0.; MAX_COMPONENTS];
+        scratch.basis.clear();
+        scratch.coefficients.clear();
+        scratch.radial.resize(len, 0.);
+
+        for (shell, &(primitive, function)) in w.shells.iter().zip(&self.starts) {
+            let center = w.atoms[shell.atom].xyz;
+            let (dy, dz) = (y - center[1], z - center[2]);
+            let d2 = dy * dy + dz * dz;
+            if d2 > shell.cutoff_r2 {
+                continue;
+            }
+
+            // The span of this block inside the cutoff sphere.
+            let half = (shell.cutoff_r2 - d2).sqrt();
+            let lo = ((center[0] - half - origin[0]) / step[0])
+                .ceil()
+                .max(start as f64);
+            let hi = ((center[0] + half - origin[0]) / step[0])
+                .floor()
+                .min(end as f64);
+            if lo > hi {
+                continue;
+            }
+
+            let (lo, hi) = (lo as usize, hi as usize);
+
+            let radial = &mut scratch.radial[lo - start..=hi - start];
+            radial.fill(0.);
+            for (p, &(_, c)) in shell.primitives.iter().enumerate() {
+                let p = primitive + p;
+                let weight = c * self.tables[1][p * ny + j] * self.tables[2][p * nz + k];
+                if weight == 0. {
+                    continue;
+                }
+
+                for (r, e) in radial
+                    .iter_mut()
+                    .zip(&self.tables[0][p * nx + lo..=p * nx + hi])
+                {
+                    *r += weight * e;
+                }
+            }
+
+            let count = shell.components.len();
+            let coefficients = &self.coefficients[function * n..(function + count) * n];
+            let column = scratch.basis.len();
+            if n > 1 {
+                scratch.basis.resize(column + count * len, 0.);
+                scratch.coefficients.extend_from_slice(coefficients);
+            }
+            for i in lo..=hi {
+                let dx = self.grid.coord(0, i) - center[0];
+                shell.angular([dx, dy, dz], dx * dx + d2, &mut angular);
+                let r = scratch.radial[i - start];
+                if n == 1 {
+                    // One orbital: contract in place.
+                    out[i - start] += r * angular[..count]
+                        .iter()
+                        .zip(coefficients)
+                        .map(|(a, c)| a * c)
+                        .sum::<f64>();
+                } else {
+                    for (m, a) in angular[..count].iter().enumerate() {
+                        scratch.basis[column + m * len + i - start] = r * a;
+                    }
+                }
+            }
+        }
+
+        if n == 1 {
+            if !self.amplitude {
+                for o in out.iter_mut() {
+                    *o *= self.weights[0] * *o;
+                }
+            }
+            return;
+        }
+
+        let functions = scratch.basis.len() / len;
+        if functions == 0 {
+            return;
+        }
+
+        scratch.orbitals.resize(len * n, 0.);
+        // SAFETY: Each matrix's dimensions and strides lie within its buffer.
+        unsafe {
+            matrixmultiply::dgemm(
+                len,
+                functions,
+                n,
+                1.,
+                scratch.basis.as_ptr(),
+                1,
+                len as isize,
+                scratch.coefficients.as_ptr(),
+                n as isize,
+                1,
+                0.,
+                scratch.orbitals.as_mut_ptr(),
+                n as isize,
+                1,
+            );
+        }
+        for (o, values) in out.iter_mut().zip(scratch.orbitals.chunks_exact(n)) {
+            *o = if self.amplitude {
+                values.iter().sum()
+            } else {
+                values
+                    .iter()
+                    .zip(&self.weights)
+                    .map(|(v, w)| w * v * v)
+                    .sum()
+            };
+        }
+    }
 }
 
 const CARTESIAN: [&str; 5] = [
@@ -404,58 +742,42 @@ impl Wavefunction {
             *c *= scale;
         }
 
+        let cutoff_r2 = cutoff_r2(l, pure, &primitives, &components);
         self.shells.push(Shell {
             atom,
             l,
             pure,
             primitives,
             components,
+            cutoff_r2,
         });
         Ok(())
+    }
+
+    /// Shells in orbital coefficient order.
+    pub fn shells(&self) -> &[Shell] {
+        &self.shells
     }
 
     /// Evaluate the basis at a point in bohr, replacing the contents of the scratch
     /// buffer in the same order as the orbital coefficients.
     pub fn basis_at(&self, point: [f64; 3], values: &mut Vec<f64>) {
         values.clear();
+        let mut angular = [0.; MAX_COMPONENTS];
 
         for shell in &self.shells {
+            let count = shell.components.len();
             let center = self.atoms[shell.atom].xyz;
-            let [x, y, z] = std::array::from_fn(|i| point[i] - center[i]);
-            let r2 = x * x + y * y + z * z;
-            let radial: f64 = shell
-                .primitives
-                .iter()
-                .map(|&(a, c)| c * (-a * r2).exp())
-                .sum();
-
-            if shell.pure {
-                // Regular solid harmonics r^l P_l^m(z/r) exp(i m phi), without the Condon-Shortley phase.
-                let mut re = 1.;
-                let mut im = 0.;
-                for m in 0..=shell.l {
-                    let mut prev = 0.;
-                    let mut curr = 1.;
-                    for n in m + 1..=shell.l {
-                        let next = ((2 * n - 1) as f64 * z * curr - (n + m - 1) as f64 * r2 * prev)
-                            / (n - m) as f64;
-                        prev = curr;
-                        curr = next;
-                    }
-                    let i = if m == 0 { 0 } else { 2 * m - 1 };
-                    values.push(radial * curr * re * shell.components[i].factor);
-                    if m > 0 {
-                        values.push(radial * curr * im * shell.components[i + 1].factor);
-                    }
-                    let k = (2 * m + 1) as f64;
-                    (re, im) = (k * (x * re - y * im), k * (y * re + x * im));
-                }
-            } else {
-                for c in &shell.components {
-                    let [a, b, d] = c.powers;
-                    values.push(radial * c.factor * x.powi(a) * y.powi(b) * z.powi(d));
-                }
+            let d: [f64; 3] = std::array::from_fn(|i| point[i] - center[i]);
+            let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if r2 > shell.cutoff_r2 {
+                values.resize(values.len() + count, 0.);
+                continue;
             }
+
+            let radial = shell.radial(r2);
+            shell.angular(d, r2, &mut angular);
+            values.extend(angular[..count].iter().map(|a| radial * a));
         }
     }
 }
