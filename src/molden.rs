@@ -512,6 +512,10 @@ impl Wavefunction {
 
     /// Read real molecular orbitals and their Gaussian basis from a Molden document.
     pub fn parse(text: &str) -> io::Result<Self> {
+        if text.trim().is_empty() {
+            return Err(invalid("Empty Molden file"));
+        }
+
         let mut section = String::new();
         let mut pure = [false; 6];
         let mut orca = false;

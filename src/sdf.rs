@@ -529,11 +529,7 @@ fn parse_metadata_section(
         if line == "$$$$" {
             break;
         }
-        if line.starts_with('>')
-            && let (Some(l), Some(r)) = (line.find('<'), line.rfind('>'))
-            && r > l + 1
-        {
-            let key = &line[l + 1..r];
+        if let Some(key) = data_item_key(line) {
             idx += 1;
 
             let mut rows_pharm: Vec<&str> = Vec::new();
@@ -960,10 +956,77 @@ fn push_record(out: &mut Vec<Sdf>, record: &[&str], record_number: usize) {
 
 fn write_metadata(key: &str, val: &str, file: &mut File) -> io::Result<()> {
     writeln!(file, "> <{key}>")?;
-    writeln!(file, "{val}")?;
+    for line in data_value_lines(val) {
+        writeln!(file, "{line}")?;
+    }
     writeln!(file)?; // blank line
 
     Ok(())
+}
+
+/// The key of a data item header line, e.g. `KEY` in `> <KEY>` or `>  <KEY>  (1)`.
+fn data_item_key(line: &str) -> Option<&str> {
+    if !line.starts_with('>') {
+        return None;
+    }
+
+    let (l, r) = (line.find('<')?, line.rfind('>')?);
+
+    (r > l + 1).then(|| &line[l + 1..r])
+}
+
+/// A data value's lines. A blank line ends the item, so these are left out.
+fn data_value_lines(val: &str) -> impl Iterator<Item = &str> {
+    val.lines().filter(|l| !l.trim().is_empty())
+}
+
+/// Set a data item in the first record of SDF text, leaving the rest as is. An empty value
+/// removes it.
+pub fn set_sdf_data_item(text: &str, key: &str, value: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(m_end) = lines.iter().position(|l| l.trim() == "M  END") else {
+        return text.to_owned();
+    };
+    let record_end = lines[m_end..]
+        .iter()
+        .position(|l| l.trim_end() == "$$$$")
+        .map_or(lines.len(), |i| m_end + i);
+
+    // The item's header, value, and the blank line ending it.
+    let existing = (m_end + 1..record_end)
+        .find(|&i| data_item_key(lines[i].trim()) == Some(key))
+        .map(|start| {
+            let mut end = start + 1;
+            while end < record_end && !lines[end].trim().is_empty() && !lines[end].starts_with('>')
+            {
+                end += 1;
+            }
+            if end < record_end && lines[end].trim().is_empty() {
+                end += 1;
+            }
+
+            (start, end)
+        });
+
+    let header = format!("> <{key}>");
+    let item = (!value.trim().is_empty()).then(|| {
+        let mut item = vec![header.as_str()];
+        item.extend(data_value_lines(value));
+        item.push("");
+        item
+    });
+
+    let (start, end) = match existing {
+        Some(range) => range,
+        None if item.is_none() => return text.to_owned(),
+        None => (record_end, record_end),
+    };
+
+    let mut result: Vec<&str> = lines[..start].to_vec();
+    result.extend(item.unwrap_or_default());
+    result.extend_from_slice(&lines[end..]);
+
+    crate::join_lines_like(&result, text)
 }
 
 pub(crate) fn parse_pharmacophore_features(

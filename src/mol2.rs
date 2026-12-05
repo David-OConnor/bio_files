@@ -24,6 +24,9 @@ use crate::{
 // For our custom format addition.
 const PHARMACOPHORE_TAG: &str = "@<BIO_FILES>PHARMACOPHORE";
 
+/// Free-text comments on the molecule. Part of the Tripos spec.
+const COMMENT_TAG: &str = "@<TRIPOS>COMMENT";
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum MolType {
     Small,
@@ -144,6 +147,7 @@ pub struct Mol2 {
     /// we are using them in Molchanica; setting up in a simimlar way to
     /// how they're stored in SDF.
     pub pharmacophore_features: Vec<PharmacophoreFeatureGeneric>,
+    /// The `@<TRIPOS>COMMENT` record. May span multiple lines.
     pub comment: Option<String>,
 }
 
@@ -184,8 +188,19 @@ impl Mol2 {
         let mut metadata = HashMap::new();
         let mut pending_metadata_key: Option<String> = None;
         let mut pending_metadata_lines: Vec<String> = Vec::new();
+        let mut in_comment_section = false;
+        let mut comment_lines: Vec<&str> = Vec::new();
 
         for line in &lines {
+            // Comment text keeps its blank lines; the next record ends it.
+            if in_comment_section {
+                if !line.starts_with('@') {
+                    comment_lines.push(line);
+                    continue;
+                }
+                in_comment_section = false;
+            }
+
             if line.trim().is_empty() {
                 continue;
             }
@@ -237,6 +252,18 @@ impl Mol2 {
                 in_atom_section = false;
                 in_bond_section = false;
                 in_bond_pharmacophore_section = false;
+                continue;
+            }
+
+            if upper.starts_with(COMMENT_TAG) {
+                in_atom_section = false;
+                in_bond_section = false;
+                in_bond_pharmacophore_section = false;
+                if let Some(key) = pending_metadata_key.take() {
+                    metadata.insert(key, pending_metadata_lines.join("\n"));
+                    pending_metadata_lines.clear();
+                }
+                in_comment_section = true;
                 continue;
             }
 
@@ -402,12 +429,8 @@ impl Mol2 {
         let mol_type = MolType::from_str(lines[3])?;
         let charge_type = ChargeType::from_str(lines[4])?;
 
-        // todo: Multi-line comments are supported by Mol2.
-        let comment = if lines[5].contains("****") {
-            None
-        } else {
-            Some(lines[5].to_owned())
-        };
+        let comment = comment_lines.join("\n").trim().to_owned();
+        let comment = (!comment.is_empty()).then_some(comment);
 
         let pharmacophore_features = if pharmacophore_rows.is_empty() {
             Vec::new()
@@ -436,16 +459,7 @@ impl Mol2 {
         writeln!(w, "{}", self.mol_type.to_str())?;
         writeln!(w, "{}", self.charge_type)?;
 
-        // //  todo: Multi-line comments are supported by Mol2
-        // let comment = match &self.comment {
-        //     Some(c) => &c,
-        //     None => "****",
-        // };
-
-        // **** Means a non-optional field is empty.
-        // writeln!(w, "{comment}")?;
-        // Optional line (comments, molecule weight, etc.)
-
+        // Status bits and the single-line molecule comment; `comment` goes in its own record.
         writeln!(w)?;
         writeln!(w)?;
 
@@ -509,6 +523,11 @@ impl Mol2 {
             write!(w, "{v}")?;
         }
 
+        if let Some(comment) = self.comment.as_ref().filter(|c| !c.trim().is_empty()) {
+            writeln!(w, "{COMMENT_TAG}")?;
+            writeln!(w, "{comment}")?;
+        }
+
         // Unofficial way of writing metadata
         for (k, v) in &self.metadata {
             writeln!(w, "\n@{k}")?;
@@ -550,4 +569,57 @@ impl From<Sdf> for Mol2 {
             comment: None,
         }
     }
+}
+
+/// Set the `@<TRIPOS>COMMENT` record of the first molecule in Mol2 text, leaving the rest as is.
+/// An empty comment removes it.
+pub fn set_mol2_comment(text: &str, comment: &str) -> String {
+    set_section(text, COMMENT_TAG, comment)
+}
+
+/// As `set_mol2_comment`, for one of our metadata sections, e.g. `@name`.
+pub fn set_mol2_metadata(text: &str, key: &str, value: &str) -> String {
+    set_section(text, &format!("@{key}"), value)
+}
+
+/// Replace, add, or remove a section of the first molecule. It runs from `header` to the next
+/// line starting with `@`.
+fn set_section(text: &str, header: &str, value: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let is_molecule = |l: &str| l.trim().eq_ignore_ascii_case("@<TRIPOS>MOLECULE");
+
+    let mol_start = lines.iter().position(|l| is_molecule(l)).unwrap_or(0);
+    let mol_end = (mol_start + 1..lines.len())
+        .find(|&i| is_molecule(lines[i]))
+        .unwrap_or(lines.len());
+
+    let existing = (mol_start..mol_end)
+        .find(|&i| lines[i].trim().eq_ignore_ascii_case(header))
+        .map(|start| {
+            let len = lines[start + 1..mol_end]
+                .iter()
+                .position(|l| l.starts_with('@'))
+                .unwrap_or(mol_end - start - 1);
+
+            (start, start + 1 + len)
+        });
+
+    let value = value.trim();
+    let item = (!value.is_empty()).then(|| {
+        let mut item = vec![header];
+        item.extend(value.lines());
+        item
+    });
+
+    let (start, end) = match existing {
+        Some(range) => range,
+        None if item.is_none() => return text.to_owned(),
+        None => (mol_end, mol_end),
+    };
+
+    let mut result: Vec<&str> = lines[..start].to_vec();
+    result.extend(item.unwrap_or_default());
+    result.extend_from_slice(&lines[end..]);
+
+    crate::join_lines_like(&result, text)
 }

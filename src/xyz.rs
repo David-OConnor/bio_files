@@ -86,6 +86,7 @@ impl Xyz {
             let posit = Vec3::new(x, y, z);
 
             atoms.push(AtomGeneric {
+                serial_number: atoms.len() as u32 + 1,
                 element,
                 posit,
                 ..Default::default()

@@ -297,6 +297,10 @@ pub enum BondType {
     Delocalized,
     /// mmCif; mostly for macromolecular components
     PolymericLink,
+    /// A non-integer bond order, as determined using quantum chemistry.
+    /// This is associated with a floating point value, not contained in
+    /// this enum to keep its Copy type and performance characteristics.
+    NonInteger,
 }
 
 impl Display for BondType {
@@ -313,6 +317,7 @@ impl Display for BondType {
             Self::Quadruple => "Quadruple",
             Self::Delocalized => "Delocalized",
             Self::PolymericLink => "Polymeric link",
+            Self::NonInteger => "Non-integer (Bond order)",
         };
         write!(f, "{name}")
     }
@@ -343,6 +348,7 @@ impl BondType {
             Self::Quadruple => "-#-",
             Self::Delocalized => "-delo-",
             Self::PolymericLink => "-poly-",
+            Self::NonInteger => "-non-integer-",
         }
         .to_string()
     }
@@ -362,6 +368,7 @@ impl BondType {
             Self::Quadruple => "quad",
             Self::Delocalized => "delo",
             Self::PolymericLink => "poly",
+            Self::NonInteger => "ni", // Non-standard
         }
         .to_string()
     }
@@ -395,6 +402,7 @@ impl FromStr for BondType {
             "quad" => Ok(BondType::Quadruple),
             "delo" => Ok(BondType::Delocalized),
             "poly" => Ok(BondType::PolymericLink),
+            "ni" => Ok(BondType::NonInteger),
             _ => Err(io::Error::new(
                 ErrorKind::InvalidData,
                 format!("Invalid BondType: {s}"),
@@ -735,4 +743,17 @@ impl PharmacophoreTypeGeneric {
             Self::Other(s) => s.clone(),
         }
     }
+}
+
+/// Join lines as `like` does: its line ending, and a trailing one if it has one. For editing a
+/// file's text in place.
+pub(crate) fn join_lines_like(lines: &[&str], like: &str) -> String {
+    let newline = if like.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let mut result = lines.join(newline);
+    if like.ends_with('\n') {
+        result.push_str(newline);
+    }
+
+    result
 }

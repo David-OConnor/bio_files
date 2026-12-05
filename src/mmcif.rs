@@ -24,6 +24,7 @@ use crate::{
     AtomGeneric, BackboneSS, ChainGeneric, ExperimentalMethod, ResidueEnd, ResidueGeneric,
     ResidueType,
     dssp::infer_secondary_structure,
+    join_lines_like,
     mmcif_aux::{CifRow, load_categories, load_ss},
 };
 
@@ -211,6 +212,7 @@ impl MmCif {
                 let c_res = col("_atom_site.label_comp_id")?;
                 let c_chain = col("_atom_site.label_asym_id")?;
                 let c_res_sn = col("_atom_site.label_seq_id")?;
+                let c_auth_res_sn = headers.iter().position(|h| *h == "_atom_site.auth_seq_id");
                 let c_occ = headers.iter().position(|h| *h == "_atom_site.occupancy");
 
                 let atom_loop_end = (i..n)
@@ -313,7 +315,13 @@ impl MmCif {
                     });
 
                     // --------- Residue / Chain bookkeeping -----------
-                    let res_sn = fields[c_res_sn].parse::<u32>().unwrap_or(0);
+                    // Non-polymers, e.g. waters, have label_seq_id "."; without the author
+                    // number, all of a chain's would merge into one residue.
+                    let res_sn = fields[c_res_sn]
+                        .parse::<u32>()
+                        .ok()
+                        .or_else(|| c_auth_res_sn.and_then(|c| fields[c].parse().ok()))
+                        .unwrap_or(0);
                     let chain_id = fields[c_chain];
                     let res_key = (chain_id.to_string(), res_sn);
 
@@ -354,42 +362,39 @@ impl MmCif {
                 if let Some((tag, val)) = line.split_once(char::is_whitespace) {
                     metadata.insert(
                         tag.to_string(),
-                        val.trim_matches('\'').to_string().trim().to_string(),
+                        val.trim().trim_matches(['\'', '"']).to_string(),
                     );
                 } else {
-                    metadata.insert(line.to_string().trim().to_string(), String::new());
+                    // The value is on the following line(s), e.g. a long title.
+                    let (val, next) = value_after_tag(&lines, i + 1);
+                    metadata.insert(line.to_string(), val);
+
+                    i = next;
+                    continue;
                 }
             }
 
             i += 1; // advance to next top-level line
         }
 
-        // Populate the residue end, now that we know when the last non-het one is.
-        {
-            let mut last_non_het = 0;
-            for (i, res) in residues.iter().enumerate() {
-                match res.res_type {
-                    ResidueType::AminoAcid(_) => last_non_het = i,
-                    _ => break,
-                }
+        // Each peptide chain has its own termini, even when residue numbers repeat.
+        let mut ends: Vec<Option<(usize, usize)>> = vec![None; chains.len()];
+        for ((chain_id, _), &res_i) in &res_idx {
+            let res = &mut residues[res_i];
+            if !matches!(res.res_type, ResidueType::AminoAcid(_)) {
+                res.end = ResidueEnd::Hetero;
+                continue;
             }
 
-            for (i, res) in residues.iter_mut().enumerate() {
-                let mut end = ResidueEnd::Internal;
+            let (first, last) = ends[chain_idx[chain_id]].get_or_insert((res_i, res_i));
+            *first = (*first).min(res_i);
+            *last = (*last).max(res_i);
+        }
 
-                // Match arm won't work due to non-constant arms, e.g. non_hetero?
-                if i == 0 {
-                    end = ResidueEnd::NTerminus;
-                } else if i == last_non_het {
-                    end = ResidueEnd::CTerminus;
-                }
-
-                match res.res_type {
-                    ResidueType::AminoAcid(_) => (),
-                    _ => end = ResidueEnd::Hetero,
-                }
-
-                res.end = end;
+        for (first, last) in ends.into_iter().flatten() {
+            residues[first].end = ResidueEnd::NTerminus;
+            if first != last {
+                residues[last].end = ResidueEnd::CTerminus;
             }
         }
 
@@ -447,15 +452,6 @@ impl MmCif {
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut file = File::create(path)?;
 
-        fn quote_if_needed(s: &str) -> String {
-            if s.is_empty() || s.chars().any(|c| c.is_whitespace()) {
-                let esc = s.replace('\'', "''");
-                format!("'{}'", esc)
-            } else {
-                s.to_string()
-            }
-        }
-
         let ident = {
             let id = self.ident.trim();
             if id.is_empty() { "UNKNOWN" } else { id }
@@ -476,7 +472,7 @@ impl MmCif {
                 continue;
             }
             if k.starts_with('_') {
-                writeln!(file, "{} {}", k, quote_if_needed(v))?;
+                writeln!(file, "{}", format_item(k, v))?;
             }
         }
         writeln!(file, "#")?;
@@ -581,4 +577,127 @@ impl MmCif {
             rcsb::load_cif(ident).map_err(|e| io::Error::other(format!("Error loading: {e:?}")))?;
         Self::new(&data_str)
     }
+}
+
+fn quote_if_needed(s: &str) -> String {
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace()) {
+        let esc = s.replace('\'', "''");
+        format!("'{}'", esc)
+    } else {
+        s.to_string()
+    }
+}
+
+/// A key-value item. Values a quoted token can't hold, e.g. multi-line ones, go in a
+/// semicolon-delimited text field.
+fn format_item(tag: &str, value: &str) -> String {
+    const RESERVED: [&str; 5] = ["data_", "loop_", "save_", "global_", "stop_"];
+    let lower = value.to_ascii_lowercase();
+
+    if value.contains(['\n', '\'', '"']) {
+        format!("{tag}\n;{value}\n;")
+    } else if value.starts_with(['_', '#', '$', '[', ']'])
+        || RESERVED.iter().any(|r| lower.starts_with(r))
+    {
+        format!("{tag} '{value}'")
+    } else {
+        format!("{tag} {}", quote_if_needed(value))
+    }
+}
+
+/// A value on the lines after its tag, starting at `start`: a semicolon-delimited text field, or
+/// a single token. Returns it, and the index of the line after it.
+fn value_after_tag(lines: &[&str], start: usize) -> (String, usize) {
+    let Some(first) = lines.get(start) else {
+        return (String::new(), start);
+    };
+
+    if let Some(first_text) = first.strip_prefix(';') {
+        let mut text = vec![first_text];
+        let mut i = start + 1;
+        while i < lines.len() && !lines[i].starts_with(';') {
+            text.push(lines[i]);
+            i += 1;
+        }
+
+        // Past the closing semicolon.
+        return (text.join("\n").trim().to_owned(), (i + 1).min(lines.len()));
+    }
+
+    let token = first.trim();
+    if token.is_empty()
+        || token.starts_with(['_', '#'])
+        || token == "loop_"
+        || token.starts_with("data_")
+    {
+        return (String::new(), start);
+    }
+
+    (token.trim_matches(['\'', '"']).to_owned(), start + 1)
+}
+
+/// Set a key-value item in mmCIF text, without re-serializing the rest. E.g. to add notes to a
+/// file's source text. An empty value removes the item. A new item goes after the others in its
+/// category, or else after the `data_` line.
+pub fn set_cif_item(text: &str, tag: &str, value: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let category = tag.split_once('.').map_or(tag, |(c, _)| c);
+
+    // Line ranges: the item's own, and the end of its category's items.
+    let mut existing = None;
+    let mut category_end = None;
+    let mut in_loop_header = false;
+
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if line == "loop_" {
+            in_loop_header = true;
+            i += 1;
+            continue;
+        }
+
+        if !line.starts_with('_') || in_loop_header {
+            // Loop headers end at the first row.
+            in_loop_header &= line.starts_with('_');
+            i += 1;
+            continue;
+        }
+
+        let item_tag = line.split_whitespace().next().unwrap_or_default();
+        let end = if line.len() == item_tag.len() {
+            value_after_tag(&lines, i + 1).1
+        } else {
+            i + 1
+        };
+
+        if item_tag == tag {
+            existing = Some((i, end));
+        }
+        if item_tag.split_once('.').map(|(c, _)| c) == Some(category) {
+            category_end = Some(end);
+        }
+
+        i = end;
+    }
+
+    let item = (!value.trim().is_empty()).then(|| format_item(tag, value.trim()));
+    let (start, end) = match existing {
+        Some(range) => range,
+        None if item.is_none() => return text.to_owned(),
+        None => {
+            let data_line = lines.iter().position(|l| l.starts_with("data_"));
+            let at = category_end.or(data_line.map(|i| i + 1)).unwrap_or(0);
+
+            (at, at)
+        }
+    };
+
+    let mut result: Vec<&str> = lines[..start].to_vec();
+    if let Some(item) = &item {
+        result.extend(item.lines());
+    }
+    result.extend_from_slice(&lines[end..]);
+
+    join_lines_like(&result, text)
 }
