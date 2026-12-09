@@ -5,20 +5,21 @@
 //!  if ORCA is available in the system PATH. It can display and parse the output.
 //!
 //! The workflow when running commands directly:
-//!   - Create a temporary directly inside the working directory
-//!   - Save a `.inp` script to that dir
-//!   - Launch that script. Note that it will add temporary and output files to that dir
-//!   - Collect the output via `stdout` and `stderr`
-//!   - Delete the temporary directory
+//!   - Save a `.inp` script, and any files it reads, to a run folder
+//!   - Launch ORCA there. It adds its output and intermediate files to that folder
+//!   - Read the results from its output, and the files it wrote
 //!
-//! This currently supports a limited subset of ORCA's functionality.
+//! [`OrcaInput::run`] uses a temporary folder, and deletes it; [`OrcaInput::run_in`] keeps its
+//! folder. [`output`] reads results from any ORCA output, [`run`] runs any input text.
+//!
+//! This currently supports a subset of ORCA's functionality. It targets ORCA 7.
 //!
 //! We make use of `Option` on input fields, allowing them to be `None` instead of setting
 //! a default value. Fields marked as None  mean *use ORCA's defaults*; this is more maintainable
 //! and simpler for the user to understand than maintaining a duplicate set of default values.
 //! It also has implications for writing vs omiting items in the input string.
 //!
-//! Most structs and enums, and many fields, link to the relevant section of the [ORCA Manual](https://www.faccts.de/docs/orca/6.1/manual),
+//! Most structs and enums, and many fields, link to the relevant section of the [ORCA Manual](https://www.faccts.de/docs/orca/7.0/manual),
 //! in lieu of direct documentation.
 //!
 //! While the `bio-files` library in general works in Python via bindings, we have not enabled the Orca
@@ -29,9 +30,12 @@ pub mod charges;
 pub mod dynamics;
 pub mod geom;
 pub mod method;
+pub mod output;
 mod plots;
+pub mod run;
 pub mod scf;
 pub mod solvation;
+pub mod surff;
 
 use std::{
     fmt::Display,
@@ -39,7 +43,8 @@ use std::{
     fs::File,
     io::{self, ErrorKind, Write},
     path::Path,
-    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 use basis_sets::BasisSet;
@@ -49,17 +54,19 @@ use scf::Scf;
 use solvation::{Solvator, SolvatorImplicit};
 
 use crate::{
-    AtomGeneric,
+    AtomGeneric, BondGeneric,
     orca::{
         charges::{ChargesOutput, MbisChargesCfg},
         dynamics::{Dynamics, DynamicsOutput},
         geom::Geom,
         plots::Plots,
+        run::{BASE, Poll, RunOptions},
+        surff::Surff,
     },
 };
 
-// Used for creating intermediate files
-const TEMP_DIR: &str = "orca_temp";
+/// The molfile an input with bonds reads its coordinates and connectivity from.
+pub const TOPOLOGY_IN: &str = "topology.mol";
 
 /// A helper. The &str and String use reflects how we use this in practie,
 /// e.g. with &str literals vs format!().
@@ -82,7 +89,7 @@ fn make_inp_block(block_name: &str, contents: &[(&str, String)], keywords: &[&st
     r
 }
 
-/// [Counterpoise Corrections](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/counterpoise.html?q=dftminis&n=0#counterpoise-corrections)
+/// [Counterpoise Corrections](https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/counterpoise.html?q=dftminis&n=0#counterpoise-corrections)
 /// See Table 2.52
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum GcpOption {
@@ -122,7 +129,7 @@ impl GcpOption {
     }
 }
 
-/// [Geometry optimization thresholds](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/optimizations.html?q=tightopt&n=0#geometry-optimization-thresholds)
+/// [Geometry optimization thresholds](https://www.faccts.de/docs/orca/7.0/manual/contents/structurereactivity/optimizations.html?q=tightopt&n=0#geometry-optimization-thresholds)
 /// Just the general ones, for their use as keywords. Only include this if intending to perform
 /// geometry optimization, for example, instead of calculating single-point energies.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -170,7 +177,7 @@ pub enum Task {
     // todo: Support RESP charges too. May just involve "RESP" instead of "MBIS".
     /// Minimal Basis Iterative Stockholder. Can be used for force field parameterization.
     /// [Charge tutorial](https://www.faccts.de/docs/orca/5.0/tutorials/prop/charges.html)
-    /// [MBIS Charges](https://www.faccts.de/docs/orca/6.1/manual/contents/spectroscopyproperties/population.html?q=mbis&n=0#mbis-charges)
+    /// [MBIS Charges](https://www.faccts.de/docs/orca/7.0/manual/contents/spectroscopyproperties/population.html?q=mbis&n=0#mbis-charges)
     MbisCharges(MbisChargesCfg),
     MolDynamics(Dynamics),
     // todo: Others A/R
@@ -182,7 +189,7 @@ impl Display for Task {
             Self::SinglePoint => "Single point energy",
             Self::GeometryOptimization(_) => "Optimize geometry",
             Self::MbisCharges(_) => "MBIS charges",
-            Self::MolDynamics(_) => "Mol dynamics (Ab-initio)",
+            Self::MolDynamics(_) => "Molecular dynamics",
         };
 
         write!(f, "{v}")
@@ -200,14 +207,18 @@ pub enum Keyword {
     D4Dispersion,
     /// AKA GOAT. https://www.faccts.de/docs/orca/6.0/tutorials/prop/goat.html
     ConformerSearch,
-    /// https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/counterpoise.html
+    /// https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/counterpoise.html
     Gcp(GcpOption),
-    /// https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/symmetry.html
+    /// https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/symmetry.html
     UseSymmetry,
-    /// https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/frequencies.html
+    /// https://www.faccts.de/docs/orca/7.0/manual/contents/structurereactivity/frequencies.html
     AnFreq,
-    /// https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/frequencies.html
+    /// https://www.faccts.de/docs/orca/7.0/manual/contents/structurereactivity/frequencies.html
     NumFreq,
+    /// Linear-scaling L-BFGS optimization, for large systems. Recommended with SURFF. Use in place
+    /// of `Task::GeometryOptimization`.
+    /// https://www.faccts.de/docs/orca/7.0/manual/contents/structurereactivity/optimizations.html
+    LOpt,
 }
 
 impl Keyword {
@@ -219,10 +230,11 @@ impl Keyword {
             Self::NumericalGradient => "NUMGRAD".to_string(),
             Self::D4Dispersion => "D4".to_string(),
             Self::ConformerSearch => "GOAT".to_string(),
-            Self::Gcp(option) => format!("GCP({}", option.keyword()),
+            Self::Gcp(option) => format!("GCP({})", option.keyword()),
             Self::UseSymmetry => "UseSymmetry".to_string(),
             Self::AnFreq => "AnFreq".to_string(),
             Self::NumFreq => "NumFreq".to_string(),
+            Self::LOpt => "L-Opt".to_string(),
         }
     }
 }
@@ -249,7 +261,7 @@ pub struct BondLocalization {
     pub method: LocalizationMethod,
 }
 
-/// [ORCA and Symmetry](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/symmetry.html)
+/// [ORCA and Symmetry](https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/symmetry.html)
 #[derive(Clone, Debug, Default)]
 pub struct Symmetry {
     pub sym_thresh: Option<f32>,
@@ -278,7 +290,7 @@ impl Symmetry {
     }
 }
 
-/// [General Structure of the Input File](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/input.html)
+/// [General Structure of the Input File](https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/input.html)
 /// Any fields marked as `Optional here`
 #[derive(Debug, Clone, Default)]
 pub struct OrcaInput {
@@ -293,7 +305,7 @@ pub struct OrcaInput {
     // pub opt_mode: Option<GeomOptThresh>,
     pub keywords: Vec<Keyword>,
     pub atoms: Vec<AtomGeneric>,
-    /// todo: Ref [this list of input blocks from the docs](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/input.html);
+    /// todo: Ref [this list of input blocks from the docs](https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/input.html);
     pub solvator: Option<Solvator>,
     pub solvator_implicit: Option<SolvatorImplicit>,
     pub bond_localization: Option<BondLocalization>,
@@ -301,8 +313,21 @@ pub struct OrcaInput {
     pub symmetry: Option<Symmetry>, // todo: Combine into task?
     // pub dynamics: Option<Dynamics>,
     pub plots: Option<Plots>,
-    // todo: A/R: https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/stabilityanalysis.html
+    // todo: A/R: https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/stabilityanalysis.html
     // pub shark: Option<Shark>,
+    /// Total charge, in e.
+    pub charge: i32,
+    /// Spin multiplicity. 0 is taken as 1.
+    pub multiplicity: u32,
+    /// Cores, through `%pal`. `None` runs serially.
+    pub nprocs: Option<u32>,
+    /// The `%SURFF` block, for [`Method::Surff`].
+    pub surff: Option<Surff>,
+    /// ALPB implicit solvent, e.g. `water`, as a keyword. For xTB methods and SURFF.
+    pub alpb_solvent: Option<String>,
+    /// If set, coordinates and connectivity go to [`TOPOLOGY_IN`], read with `* MolFile` (ORCA 7).
+    /// SURFF takes its topology from these bonds, instead of perceiving one.
+    pub bonds: Option<Vec<BondGeneric>>,
 }
 
 impl OrcaInput {
@@ -323,7 +348,7 @@ impl OrcaInput {
         // --- Initial line ---
         result.push_str(&format!("!{}", self.method.keyword()));
 
-        if !self.method.is_composite() {
+        if self.method.uses_basis() {
             result.push_str(&format!(" {}", self.basis_set.keyword()));
         }
 
@@ -346,9 +371,11 @@ impl OrcaInput {
                     result.push_str(&cfg.make_inp());
                 }
             }
-            Task::MolDynamics(md) => {
-                result.push_str(&format!(" {}", md.make_inp()));
-            }
+            Task::MolDynamics(_) => result.push_str(" MD"),
+        }
+
+        if let Some(solvent) = &self.alpb_solvent {
+            result.push_str(&format!(" ALPB({solvent})"));
         }
 
         for kw in &self.keywords {
@@ -360,6 +387,10 @@ impl OrcaInput {
         }
 
         // --- Blocks ---
+        if let Some(n) = self.nprocs.filter(|&n| n > 1) {
+            result.push_str(&format!("\n%pal nprocs {n} end"));
+        }
+
         if let Some(v) = &self.method_section {
             result.push('\n');
             result.push_str(&v.make_inp());
@@ -400,7 +431,23 @@ impl OrcaInput {
             result.push_str(&v.make_inp());
         }
 
-        result.push_str("\n\n* xyz 0 1\n");
+        if let Some(v) = self.surff.as_ref().filter(|v| !v.is_default()) {
+            result.push('\n');
+            result.push_str(&v.make_inp());
+        }
+
+        if let Task::MolDynamics(md) = &self.task {
+            result.push('\n');
+            result.push_str(&md.make_inp());
+        }
+
+        let (charge, mult) = (self.charge, self.multiplicity.max(1));
+        if self.bonds.is_some() {
+            result.push_str(&format!("\n\n* MolFile {charge} {mult} {TOPOLOGY_IN}\n"));
+            return result;
+        }
+
+        result.push_str(&format!("\n\n* xyz {charge} {mult}\n"));
 
         // --- Atoms ---
         for atom in &self.atoms {
@@ -425,79 +472,104 @@ impl OrcaInput {
         write!(file, "{text}")
     }
 
-    /// Run this command in Orca, and collect the output. Requires `orca` to be available
-    /// on the system PATH environment variable.
-    /// todo: Outputs a string for now; adjust this as required into a custom output struct
+    /// Write `<base>.inp` to `directory`, with [`TOPOLOGY_IN`] if the input has bonds.
+    pub fn save_files(&self, directory: &Path) -> io::Result<()> {
+        fs::create_dir_all(directory)?;
+        self.save(&directory.join(format!("{BASE}.inp")))?;
+
+        if let Some(bonds) = &self.bonds {
+            let mol = surff::molfile(&self.atoms, bonds, "ORCA input")?;
+            fs::write(directory.join(TOPOLOGY_IN), mol)?;
+        }
+
+        Ok(())
+    }
+
+    /// Run in a temporary folder, deleted after. Requires `orca` on the system PATH, or
+    /// `ORCA_EXECUTABLE`.
     pub fn run(&self) -> io::Result<OrcaOutput> {
-        let dir = Path::new(TEMP_DIR);
-        fs::create_dir_all(dir)?;
+        let dir = run::temp_dir("orca")?;
+        let result = self.run_in(&dir, &RunOptions::default());
+        let _ = fs::remove_dir_all(&dir);
 
-        let inp_fname = "temp_orca_input.inp";
-        let inp_path = dir.join(Path::new(inp_fname));
-        self.save(&inp_path)?;
+        result
+    }
 
-        let cmd_out = match Command::new("orca")
-            .current_dir(dir)
-            .args([inp_fname])
-            .output()
-        {
-            Ok(out) => out,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                // Orca binary not found on PATH
-                fs::remove_dir_all(dir)?;
-
-                return Err(io::Error::new(
+    /// Run in `directory`, keeping ORCA's files there. Blocking.
+    pub fn run_in(&self, directory: &Path, options: &RunOptions) -> io::Result<OrcaOutput> {
+        let executable = match options.executable {
+            Some(path) => path.to_owned(),
+            None => run::find_executable().ok_or_else(|| {
+                io::Error::new(
                     ErrorKind::NotFound,
                     "`orca` executable not found in the system PATH",
-                ));
-            }
-            Err(e) => return Err(e),
+                )
+            })?,
         };
 
-        if !cmd_out.status.success() {
-            let stderr_str = String::from_utf8_lossy(&cmd_out.stderr);
-            fs::remove_dir_all(dir)?;
+        self.save_files(directory)?;
 
-            return Err(io::Error::other(format!(
-                "Problem reading out temporary ORCA file: {}",
-                stderr_str
-            )));
-        }
+        let md = match &self.task {
+            Task::MolDynamics(md) => Some(md),
+            _ => None,
+        };
+        let stop_path = directory.join(dynamics::STOP_FILE);
+        let energy_path = directory.join(dynamics::energy_file(BASE));
+        let mut stop_requested: Option<Instant> = None;
 
-        // Convert stdout bytes to String
-        let result_text = String::from_utf8(cmd_out.stdout)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-
-        if !result_text.contains("****ORCA TERMINATED NORMALLY****") {
-            return Err(io::Error::other(format!(
-                "ORCA terminated abnormally: {result_text}"
-            )));
-        }
-
-        let result = match &self.task {
-            Task::SinglePoint => {
-                // todo
-                OrcaOutput::Text(result_text)
+        // MD stops after its current step when asked, and keeps its output. Anything else, or MD
+        // that doesn't stop in time, is killed.
+        let poll = || {
+            if let (Some(step), Some(_)) = (options.md_step, md)
+                && let Some(latest) = dynamics::latest_step(&energy_path)
+            {
+                step.store(latest, Ordering::Relaxed);
             }
-            Task::MolDynamics(md) => {
-                let out = dir.join(&md.traj_out_dir);
-                let out = DynamicsOutput::new(&out, result_text)?;
-                OrcaOutput::Dynamics(out)
+
+            if !options
+                .cancel
+                .is_some_and(|c: &AtomicBool| c.load(Ordering::Relaxed))
+            {
+                return Poll::Continue;
             }
-            Task::MbisCharges(_) => {
-                let out = ChargesOutput::new(result_text)?;
-                OrcaOutput::Charges(out)
+            if md.is_none() {
+                return Poll::Kill;
             }
-            Task::GeometryOptimization(_) => {
-                let out = GeometryOutput::new(result_text)?;
-                OrcaOutput::Geometry(out)
+
+            let since = *stop_requested.get_or_insert_with(|| {
+                let _ = fs::write(&stop_path, "");
+                Instant::now()
+            });
+            if since.elapsed() > Duration::from_secs(60) {
+                Poll::Kill
+            } else {
+                Poll::Continue
             }
         };
 
-        // Remove the entire temporary directory.
-        fs::remove_dir_all(dir)?;
+        let result = run::run(&executable, directory, BASE, &options.env, poll);
+        let stopped = options.cancel.is_some_and(|c| c.load(Ordering::Relaxed));
 
-        Ok(result)
+        if let Some(md) = md {
+            // A stopped run still has its trajectory so far.
+            let text = match result {
+                Ok(text) => text,
+                Err(e) if stopped => {
+                    fs::read_to_string(directory.join(format!("{BASE}.out"))).map_err(|_| e)?
+                }
+                Err(e) => return Err(e),
+            };
+            let out = DynamicsOutput::read(directory, BASE, md, text, options.frame_step, stopped)?;
+
+            return Ok(OrcaOutput::Dynamics(out));
+        }
+
+        let text = result?;
+        Ok(match &self.task {
+            Task::SinglePoint | Task::MolDynamics(_) => OrcaOutput::Text(text),
+            Task::MbisCharges(_) => OrcaOutput::Charges(ChargesOutput::new(text)?),
+            Task::GeometryOptimization(_) => OrcaOutput::Geometry(GeometryOutput::new(text)?),
+        })
     }
 }
 

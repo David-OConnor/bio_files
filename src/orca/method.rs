@@ -3,8 +3,8 @@
 use crate::orca::make_inp_block;
 
 /// [Single point energies](https://www.faccts.de/docs/orca/6.0/tutorials/prop/single_point.html)
-/// [Hartree Fock Theory](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/hartreefock.html)
-/// [Density Functional Theory](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/DensityFunctionalTheory.html)
+/// [Hartree Fock Theory](https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/hartreefock.html)
+/// [Density Functional Theory](https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/DensityFunctionalTheory.html)
 ///  Note that this currently sets the first line of the ORCA input,
 /// not the %method% block.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -12,7 +12,7 @@ use crate::orca::make_inp_block;
 pub enum Method {
     /// https://www.faccts.de/docs/orca/6.0/tutorials/prop/single_point.html#hartree-fock-hf
     HartreeFock,
-    /// https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/3cmethods.html?q=r2scan&n=0#hf-3c
+    /// https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/3cmethods.html?q=r2scan&n=0#hf-3c
     Hf_3c,
     /// https://www.faccts.de/docs/orca/6.0/tutorials/prop/single_point.html#density-functional-theory-dft
     /// todo: Multiple DFT functionals.
@@ -31,12 +31,18 @@ pub enum Method {
     /// https://www.faccts.de/docs/orca/6.0/tutorials/prop/single_point.html#coupled-cluster-cc
     CoupledCluster,
     Xtb,
+    /// [g-xTB](https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/semiempirical.html),
+    /// through the xtb program. ORCA 7.
+    Gxtb,
+    /// [SURFF](https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/surff.html): ORCA 7's
+    /// universal force field. See [`super::surff`].
+    Surff,
     // todo: Support other semiemperical methods; XTB2 is just one.
     /// https://www.faccts.de/docs/orca/6.0/tutorials/prop/single_point.html#semiempirical-methods-sqm
     SemiEmpericalMethods,
 
     // --- Gradient corrected functions (GGA) -----
-    // [Docs, Table 3.2](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/DensityFunctionalTheory.html#gradient-corrected-functionals-meta-ggas)
+    // [Docs, Table 3.2](https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/DensityFunctionalTheory.html#gradient-corrected-functionals-meta-ggas)
     BP86,
     BLYP,
     OLYP,
@@ -63,7 +69,7 @@ pub enum Method {
     #[default]
     r2SCAN_3c,
     // --- End GGAs
-    // --- Global hybrid functions. [Docs Table 3.4](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/DensityFunctionalTheory.html#global-hybrid-functionals)
+    // --- Global hybrid functions. [Docs Table 3.4](https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/DensityFunctionalTheory.html#global-hybrid-functionals)
     B1LYP,
     B3LYP,
     B3LYP_G,
@@ -109,6 +115,8 @@ impl Method {
             Self::TripleHybridDft => "B3LYP-D3(BJ)", // todo: QC this one
             Self::CoupledCluster => "DLPNO-CCSD(T)",
             Self::Xtb => "XTB", // todo?
+            Self::Gxtb => "g-xTB",
+            Self::Surff => "SURFF",
             Self::SemiEmpericalMethods => "XTB2",
             // GGA
             Self::BP86 => "BP86",
@@ -181,10 +189,49 @@ impl Method {
                 | Self::wB97x_3c
         )
     }
+
+    /// Whether the input names a basis set for this method. Composite, semiempirical and force-field
+    /// methods bring their own, or need none.
+    pub fn uses_basis(self) -> bool {
+        !self.is_composite()
+            && !matches!(
+                self,
+                Self::Xtb | Self::Gxtb | Self::SemiEmpericalMethods | Self::Surff | Self::None
+            )
+    }
 }
 
-/// https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/dispersioncorrections.html#dispersion-corrections
-/// https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/dispersioncorrections.html#id41
+/// Whether a method keyword, e.g. `B3LYP` or `XTB2`, needs a basis set alongside it.
+pub fn keyword_uses_basis(method: &str) -> bool {
+    let method = method.trim().to_ascii_lowercase();
+
+    !(method.ends_with("-3c")
+        || keyword_is_xtb(&method)
+        || keyword_is_surff(&method)
+        || matches!(method.as_str(), "am1" | "pm3" | "mndo" | "zindo/s"))
+}
+
+/// Whether a method keyword is xTB: GFNn-xTB, GFN-FF, or g-xTB. Those take ALPB, ddCOSMO and
+/// CPCM-X solvation.
+pub fn keyword_is_xtb(method: &str) -> bool {
+    let method = method.trim().to_ascii_lowercase();
+    let method = method.strip_prefix("native-").unwrap_or(&method);
+
+    method.starts_with("xtb") || method.starts_with("gfn") || method == "g-xtb"
+}
+
+/// Whether a method keyword is ORCA's own xTB, rather than the external xtb program.
+pub fn keyword_is_native_xtb(method: &str) -> bool {
+    method.trim().to_ascii_lowercase().starts_with("native-")
+}
+
+/// Whether a method keyword is SURFF. SURFF takes ALPB solvation, and has no wavefunction.
+pub fn keyword_is_surff(method: &str) -> bool {
+    method.trim().eq_ignore_ascii_case("surff")
+}
+
+/// https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/dispersioncorrections.html#dispersion-corrections
+/// https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/dispersioncorrections.html#id41
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum DispersionCorrection {
     DftDopt,
@@ -277,7 +324,7 @@ impl Correlation {
     }
 }
 
-/// [General structure of the Input File](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/input.html)
+/// [General structure of the Input File](https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/input.html)
 #[derive(Clone, Debug)]
 pub struct MethodSection {
     // todo: How does `functional` differ from `method` key? For example, I see

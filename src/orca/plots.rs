@@ -1,4 +1,4 @@
-//! [Orbital and Density Plots](https://www.faccts.de/docs/orca/6.1/manual/contents/utilitiesvisualization/plots.html)
+//! [Orbital and Density Plots](https://www.faccts.de/docs/orca/7.0/manual/contents/utilitiesvisualization/plots.html)
 
 use crate::orca::make_inp_block;
 

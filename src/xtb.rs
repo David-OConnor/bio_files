@@ -1,4 +1,4 @@
-//! Native GFN-FF molecular dynamics through xTB.
+//! Native molecular dynamics through xTB: GFN-FF, GFN2-xTB, or g-xTB (with g-xTB's xtb build).
 
 use std::{
     env,
@@ -13,8 +13,118 @@ use std::{
 
 use crate::{AtomGeneric, Xyz, md_out::create_run_dir};
 
+/// The potential xTB's MD runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XtbMdMethod {
+    #[default]
+    Gfnff,
+    Gfn2,
+    /// Requires g-xTB's xtb build.
+    Gxtb,
+}
+
+impl XtbMdMethod {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gfnff => "GFN-FF",
+            Self::Gfn2 => "GFN2-xTB",
+            Self::Gxtb => "g-xTB",
+        }
+    }
+
+    pub fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Gfnff => &["--gfnff"],
+            Self::Gfn2 => &["--gfn", "2"],
+            Self::Gxtb => &["--gxtb"],
+        }
+    }
+
+    /// From a saved xTB command line.
+    pub fn from_command(command: &str) -> Self {
+        let args: Vec<_> = command.split_whitespace().collect();
+        if args.contains(&"--gxtb") {
+            Self::Gxtb
+        } else if args.windows(2).any(|w| w == ["--gfn", "2"]) || args.contains(&"--gfn2") {
+            Self::Gfn2
+        } else {
+            Self::Gfnff
+        }
+    }
+
+    pub fn max_atomic_number(self) -> u8 {
+        match self {
+            Self::Gxtb => 103,
+            _ => 86,
+        }
+    }
+
+    /// ALPB for GFN-FF and GFN2; GBE and COSMO in g-xTB's build only.
+    pub fn has_solvent_model(self, model: XtbSolventModel) -> bool {
+        (self == Self::Gxtb) != (model == XtbSolventModel::Alpb)
+    }
+}
+
+/// An implicit solvent model of xTB's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XtbSolventModel {
+    #[default]
+    Alpb,
+    /// g-xTB's generalized Born. Electrostatics only.
+    Gbe,
+    /// g-xTB's ddCOSMO. Gradients lack the solute's response.
+    Cosmo,
+}
+
+impl XtbSolventModel {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Alpb => "ALPB",
+            Self::Gbe => "GBE",
+            Self::Cosmo => "COSMO",
+        }
+    }
+
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Alpb => "--alpb",
+            Self::Gbe => "--gbe",
+            Self::Cosmo => "--cosmo",
+        }
+    }
+}
+
+/// An implicit solvent: a model, and a solvent name xTB has parameters for, e.g. `water`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XtbSolvent {
+    pub model: XtbSolventModel,
+    pub name: String,
+}
+
+impl XtbSolvent {
+    /// From a saved xTB command line.
+    pub fn from_command(command: &str) -> Option<Self> {
+        let args: Vec<_> = command.split_whitespace().collect();
+
+        [
+            XtbSolventModel::Alpb,
+            XtbSolventModel::Gbe,
+            XtbSolventModel::Cosmo,
+        ]
+        .into_iter()
+        .find_map(|model| {
+            let i = args.iter().position(|&a| a == model.flag())?;
+            Some(Self {
+                model,
+                name: (*args.get(i + 1)?).to_owned(),
+            })
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct XtbInput {
+    pub method: XtbMdMethod,
     pub atoms: Vec<AtomGeneric>,
     /// Picoseconds.
     pub dt: f64,
@@ -25,14 +135,15 @@ pub struct XtbInput {
     pub output_interval: usize,
     pub relaxation_iters: Option<usize>,
     pub charge: f64,
-    pub alpb_solvent: Option<String>,
+    pub solvent: Option<XtbSolvent>,
+    /// GFN-FF only.
     pub parameter_file: Option<PathBuf>,
-    /// Otherwise XTB_EXECUTABLE, then xtb on PATH.
+    /// Otherwise XTB_EXECUTABLE, then xtb on PATH. For g-xTB, GXTB_EXECUTABLE only.
     pub executable: Option<PathBuf>,
     /// None permits an unbounded MD run.
     pub timeout: Option<Duration>,
     /// GFN-FF topology (`gfnff_topo`) for this system from an earlier run; skips xTB's setup,
-    /// which is slow for large systems. Linked, or copied, into the run directory.
+    /// which is slow for large systems. Linked, or copied, into the run directory. GFN-FF only.
     pub topology: Option<PathBuf>,
     /// Load every nth trajectory frame into `XtbOutput`; `xtb.trj` keeps all. 0 and 1 load all.
     pub frame_step: usize,
@@ -118,15 +229,33 @@ impl XtbInput {
     }
 
     pub fn validate_with_options(&self, options: &XtbMdOptions) -> io::Result<()> {
+        let max_z = self.method.max_atomic_number();
         if self.atoms.is_empty()
             || self.atoms.iter().any(|a| {
-                !(1..=86).contains(&a.element.atomic_number())
+                !(1..=max_z).contains(&a.element.atomic_number())
                     || a.posit.to_arr().iter().any(|v| !v.is_finite())
             })
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "GFN-FF requires finite coordinates and elements H–Rn",
+                format!(
+                    "{} requires finite coordinates and elements H–{}",
+                    self.method.name(),
+                    if max_z == 86 { "Rn" } else { "Lr" }
+                ),
+            ));
+        }
+
+        if let Some(solvent) = &self.solvent
+            && !self.method.has_solvent_model(solvent.model)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} MD has no {} solvent here",
+                    self.method.name(),
+                    solvent.model.name()
+                ),
             ));
         }
 
@@ -158,14 +287,15 @@ impl XtbInput {
             ));
         }
 
-        if self.alpb_solvent.as_deref().is_some_and(|s| {
+        if self.solvent.as_ref().is_some_and(|solvent| {
+            let s = &solvent.name;
             s.is_empty()
                 || s.starts_with('-')
                 || s.chars().any(|c| c.is_whitespace() || c.is_control())
         }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "ALPB solvent must be a single xTB solvent name",
+                "The implicit solvent must be a single xTB solvent name",
             ));
         }
 
@@ -210,7 +340,7 @@ impl XtbInput {
         fs::create_dir_all(directory)?;
         Xyz {
             atoms: self.atoms.clone(),
-            comment: "GFN-FF MD".into(),
+            comment: format!("{} MD", self.method.name()),
         }
         .save(&directory.join("geometry.xyz"))?;
 
@@ -244,11 +374,12 @@ impl XtbInput {
                 options.optimizer.input_name()
             )?;
         }
+        let gfnff = self.method == XtbMdMethod::Gfnff;
         for (name, body) in [
             ("constrain", &options.restraints),
             ("ffnb", &options.neighbors),
         ] {
-            if !body.trim().is_empty() {
+            if !body.trim().is_empty() && (gfnff || name != "ffnb") {
                 writeln!(input, "${name}\n{}\n$end", body.trim())?;
             }
         }
@@ -258,7 +389,7 @@ impl XtbInput {
             fs::write(directory.join("mdrestart"), restart)?;
         }
 
-        if let Some(path) = &self.parameter_file {
+        if let Some(path) = self.parameter_file.as_ref().filter(|_| gfnff) {
             let destination = directory.join(".param_gfnff.xtb");
             if destination.canonicalize().ok().as_ref() != Some(&path.canonicalize()?) {
                 fs::copy(path, destination)?;
@@ -274,10 +405,9 @@ impl XtbInput {
     }
 
     fn args(&self, options: &XtbMdOptions) -> Vec<String> {
-        let mut args: Vec<String> = ["geometry.xyz", "--gfnff", "--input", "md.inp", "--chrg"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let mut args = vec!["geometry.xyz".to_owned()];
+        args.extend(self.method.args().iter().map(|&a| a.to_owned()));
+        args.extend(["--input".into(), "md.inp".into(), "--chrg".into()]);
         args.push((self.charge.round() as i32).to_string());
         args.push(
             if self.relaxation_iters.is_some() && options.restart.is_none() {
@@ -287,8 +417,8 @@ impl XtbInput {
             }
             .into(),
         );
-        if let Some(solvent) = &self.alpb_solvent {
-            args.extend(["--alpb".into(), solvent.clone()]);
+        if let Some(solvent) = &self.solvent {
+            args.extend([solvent.model.flag().into(), solvent.name.clone()]);
         }
         if options.threads != 1 {
             args.extend(["--parallel".into(), options.threads.to_string()]);
@@ -297,7 +427,7 @@ impl XtbInput {
         args
     }
 
-    /// Run in a new `md_out/xtb_{timestamp}/` directory; retain inputs, logs, topology, and
+    /// Run in a new `md_out/xtb_{timestamp}/` (or `gxtb_`) directory; retain inputs, logs, topology, and
     /// restart data.
     pub fn run(&self) -> io::Result<XtbOutput> {
         self.run_with_cancel(&AtomicBool::new(false))
@@ -313,23 +443,38 @@ impl XtbInput {
         cancel: &AtomicBool,
     ) -> io::Result<XtbOutput> {
         self.validate_with_options(options)?;
-        let executable = self
-            .executable
-            .clone()
-            .or_else(|| env::var_os("XTB_EXECUTABLE").map(PathBuf::from))
-            .unwrap_or_else(|| "xtb".into());
+        let gxtb = self.method == XtbMdMethod::Gxtb;
+        // `xtb` on PATH is xTB's, which lacks g-xTB.
+        let executable = match self.executable.clone() {
+            Some(path) => path,
+            None if gxtb => env::var_os("GXTB_EXECUTABLE")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "g-xTB MD requires g-xTB's xtb build. Set its path, or GXTB_EXECUTABLE.",
+                    )
+                })?,
+            None => env::var_os("XTB_EXECUTABLE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "xtb".into()),
+        };
         let executable = if executable.components().count() > 1 {
             fs::canonicalize(executable)?
         } else {
             executable
         };
 
-        let directory = create_run_dir("xtb")?;
+        let directory = create_run_dir(if gxtb { "gxtb" } else { "xtb" })?;
         self.save_with_options(&directory, options)?;
         let directory = fs::canonicalize(directory)?;
 
         // A missing seed only costs xTB's setup time.
-        if let Some(source) = &self.topology {
+        if let Some(source) = self
+            .topology
+            .as_ref()
+            .filter(|_| self.method == XtbMdMethod::Gfnff)
+        {
             let dest = directory.join("gfnff_topo");
             if fs::hard_link(source, &dest).is_err() {
                 let _ = fs::copy(source, &dest);

@@ -4,7 +4,7 @@ use std::fmt::{Display, Formatter};
 
 use BasisSet::*;
 
-/// [See Table 2.12, 2.13 and further](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/basisset.html)
+/// [See Table 2.12, 2.13 and further](https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/basisset.html)
 // todo: Do we want to split this up into wrapped enums by category for organization,
 // todo: or let downstream applications handle that?
 #[derive(Clone, Copy, PartialEq, Debug, Default)]

@@ -1,5 +1,5 @@
 //! Implicit and exlicit solvation
-//! [Implicit Solvation](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/solvationmodels.html)
+//! [Implicit Solvation](https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/solvationmodels.html)
 
 use super::make_inp_block;
 
@@ -34,26 +34,26 @@ impl ImplicitSolvationSurfaceType {
     }
 }
 
-/// [Implicit Solvation](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/solvationmodels.html)
+/// [Implicit Solvation](https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/solvationmodels.html)
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ImplicitSolvationModel {
-    /// https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/solvationmodels.html#the-conductor-like-polarizable-continuum-model-c-pcm
+    /// https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/solvationmodels.html#the-conductor-like-polarizable-continuum-model-c-pcm
     // todo: Can also be used as a keyword like `CPCM(Water)`?
     Cpcm,
-    /// https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/solvationmodels.html#the-smd-solvation-model
+    /// https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/solvationmodels.html#the-smd-solvation-model
     Smd,
     OpenCosmo,
     Alpb,
 }
 
-/// [Implicit Solvation: Keyword List](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/solvationmodels.html#complete-keyword-list-for-the-cpcm-block)
+/// [Implicit Solvation: Keyword List](https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/solvationmodels.html#complete-keyword-list-for-the-cpcm-block)
 #[derive(Clone, Debug)]
 pub struct SolvatorImplicit {
     pub model: ImplicitSolvationModel,
     pub solvent: Solvent,
     pub surface_type: Option<ImplicitSolvationSurfaceType>,
     // todo: GEneralize these keywords?
-    // https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/solvationmodels.html#complete-keyword-list-for-the-cpcm-block
+    // https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/solvationmodels.html#complete-keyword-list-for-the-cpcm-block
     pub epsilon: Option<f32>,
     pub rsolv: Option<f32>,
     pub draco: bool,
@@ -63,7 +63,7 @@ pub struct SolvatorImplicit {
 }
 
 impl SolvatorImplicit {
-    /// https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/solvationmodels.html#complete-keyword-list-for-the-cpcm-block
+    /// https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/solvationmodels.html#complete-keyword-list-for-the-cpcm-block
     pub fn make_inp(&self) -> String {
         // todo: DRY
         let mut contents: Vec<(&str, String)> = vec![("solvent", self.solvent.keyword())];
@@ -117,7 +117,7 @@ impl ImplicitSolvationModel {
     }
 }
 
-/// [Implicit Solvation](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/solvationmodels.html)
+/// [Implicit Solvation](https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/solvationmodels.html)
 #[derive(Clone, Debug)]
 // todo: Consider renaming SolvatorExplicit?
 pub struct Solvator {
@@ -143,7 +143,7 @@ impl Solvator {
     }
 }
 
-/// [Implicit Solvation, Table 2.56](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/solvationmodels.html#id42)
+/// [Implicit Solvation, Table 2.56](https://www.faccts.de/docs/orca/7.0/manual/contents/essentialelements/solvationmodels.html#id42)
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Solvent {
     // todo: Fill out and cite the source

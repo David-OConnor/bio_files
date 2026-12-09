@@ -1,5 +1,5 @@
 //! For computing atom-centered charges, e.g. MBIS, CHELPG, and RESP.
-//! [Docs](https://www.faccts.de/docs/orca/6.1/manual/contents/spectroscopyproperties/population.html?q=mbis&n=0#mbis-charges)
+//! [Docs](https://www.faccts.de/docs/orca/7.0/manual/contents/spectroscopyproperties/population.html?q=mbis&n=0#mbis-charges)
 
 // todo: Support CHELPG and RESP.
 
@@ -56,7 +56,7 @@ pub struct Octopole {
 }
 
 /// [Charge tutorial](https://www.faccts.de/docs/orca/5.0/tutorials/prop/charges.html)
-/// [MBIS Charges](https://www.faccts.de/docs/orca/6.1/manual/contents/spectroscopyproperties/population.html?q=mbis&n=0#mbis-charges)
+/// [MBIS Charges](https://www.faccts.de/docs/orca/7.0/manual/contents/spectroscopyproperties/population.html?q=mbis&n=0#mbis-charges)
 #[derive(Debug, Clone)]
 pub struct ChargesOutput {
     pub text: String,
