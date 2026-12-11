@@ -23,6 +23,7 @@ pub mod gromacs;
 pub mod md_out;
 pub mod md_params;
 pub mod orca;
+pub mod qc;
 
 pub mod amber_typedef;
 pub mod bond_inference;

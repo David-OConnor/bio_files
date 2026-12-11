@@ -230,7 +230,7 @@ pub fn kill_on(cancel: Option<&AtomicBool>) -> impl FnMut() -> Poll {
 }
 
 /// Kill a child and the programs it started, e.g. `orca_md` or MPI workers.
-fn terminate(child: &mut Child) -> io::Result<()> {
+pub(crate) fn terminate(child: &mut Child) -> io::Result<()> {
     #[cfg(unix)]
     {
         unsafe extern "C" {

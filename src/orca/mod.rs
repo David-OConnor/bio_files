@@ -36,6 +36,9 @@ pub mod run;
 pub mod scf;
 pub mod solvation;
 pub mod surff;
+mod task;
+
+pub use task::OrcaTask;
 
 use std::{
     fmt::Display,

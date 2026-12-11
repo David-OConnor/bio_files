@@ -1,5 +1,9 @@
 //! Native molecular dynamics through xTB: GFN-FF, GFN2-xTB, or g-xTB (with g-xTB's xtb build).
 
+#[cfg(feature = "axtb")]
+pub mod axtb;
+pub mod qc;
+
 use std::{
     env,
     fs::{self, File},
