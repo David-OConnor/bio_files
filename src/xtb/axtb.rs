@@ -17,16 +17,19 @@ use axtb::{
     units::{AATOAU, AUTOAA, HARTREE_TO_EV},
     vibrations::{self, ThermoOptions, VibAnalysis, VibOptions},
 };
+
 use hartree::{
     core::{Atom, Element as HartreeElement, units::AU_DIPOLE_TO_DEBYE},
     opt::{self, OptError, OptOptions, OptResult, OptStep},
 };
+
 use na_seq::Element;
 use serde_json::{Value, json};
 
 use super::qc::{
     self as xtb_qc, OptLevel, XtbMethod, XtbParams, XtbProgram, XtbSolvation, XtbTask,
 };
+
 use crate::{
     qc::{electron_count, overridden},
     qc_keyword_enum as keyword_enum,

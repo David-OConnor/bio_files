@@ -154,6 +154,10 @@ pub struct Mol2 {
 impl Mol2 {
     /// From a string of a Mol2 text file.
     pub fn new(text: &str) -> io::Result<Self> {
+        Self::parse_record(text, false)
+    }
+
+    fn parse_record(text: &str, conformer: bool) -> io::Result<Self> {
         // todo: For these `new` methods in general that take a &str param: Should we use
         // todo R: Reed + Seek instead, and pass a Cursor or File object? Probably doesn't matter.
         // todo Either way, we should keep it consistent between the files.
@@ -313,7 +317,7 @@ impl Mol2 {
             if in_atom_section {
                 let cols: Vec<&str> = line.split_whitespace().collect();
 
-                if cols.len() < 5 {
+                if cols.len() < 6 {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "Not enough columns on Mol2 atom row",
@@ -330,7 +334,11 @@ impl Mol2 {
                     atom_name = before_dot.to_string();
                 }
 
-                let element = el_from_atom_name(&atom_name);
+                let element = if conformer {
+                    na_seq::Element::from_letter(cols[1])?
+                } else {
+                    el_from_atom_name(&atom_name)
+                };
 
                 let x = cols[2].parse::<f64>().map_err(|_| {
                     io::Error::new(ErrorKind::InvalidData, "Could not parse X coordinate")
@@ -349,7 +357,16 @@ impl Mol2 {
                 };
 
                 // todo: ALso, parse the charge type at line 4.
-                let partial_charge = if charge.abs() < 0.000001 {
+                let partial_charge = if conformer {
+                    let value = cols
+                        .get(8)
+                        .ok_or_else(|| invalid_set("Missing charge column"))?;
+                    Some(
+                        value
+                            .parse()
+                            .map_err(|_| invalid_set("Invalid charge column"))?,
+                    )
+                } else if charge.abs() < 0.000001 {
                     None
                 } else {
                     Some(charge)
@@ -451,6 +468,10 @@ impl Mol2 {
     }
 
     pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+        self.write_record(w, false)
+    }
+
+    fn write_record(&self, w: &mut impl Write, full_precision: bool) -> io::Result<()> {
         // There is a subtlety here. Add that to your parser as well. There are two values
         // todo in the ws we have; this top ident is not the DB id.
         writeln!(w, "@<TRIPOS>MOLECULE")?;
@@ -489,6 +510,21 @@ impl Mol2 {
             // let res_name = String::new();
             // for res in &self.
 
+            if full_precision {
+                writeln!(
+                    w,
+                    "{} {} {} {} {} {} 1 MOL {}",
+                    atom.serial_number,
+                    type_in_res,
+                    atom.posit.x,
+                    atom.posit.y,
+                    atom.posit.z,
+                    ff_type,
+                    atom.partial_charge.unwrap_or_default()
+                )?;
+                continue;
+            }
+
             writeln!(
                 w,
                 "{:>7} {:<8} {:>10.4} {:>10.4} {:>10.4} {:<6} {:>5} {:<8} {:>9.6}",
@@ -509,7 +545,7 @@ impl Mol2 {
         for (i, bond) in self.bonds.iter().enumerate() {
             writeln!(
                 w,
-                "{:>6}{:>6}{:>6} {:<3}",
+                "{:>6} {:>6} {:>6} {:<3}",
                 i + 1,
                 bond.atom_0_sn,
                 bond.atom_1_sn,
@@ -622,4 +658,244 @@ fn set_section(text: &str, header: &str, value: &str) -> String {
     result.extend_from_slice(&lines[end..]);
 
     crate::join_lines_like(&result, text)
+}
+
+/// A .mol2c set contains a versioned header and one extended Mol2 record per pose.
+/// Non-hydrogen atoms correspond by order. Hydrogen counts and bonds may differ.
+#[derive(Clone, Debug)]
+pub struct Mol2ConformerSet {
+    pub heavy_atoms: Vec<na_seq::Element>,
+    pub metadata: HashMap<String, String>,
+    pub name: Option<String>,
+    pub notes: String,
+    pub conformers: Vec<Mol2>,
+}
+
+const SET_HEADER: &str = "@<BIO_FILES>CONFORMER_SET 1";
+const POSE_HEADER: &str = "@<BIO_FILES>CONFORMER";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SetHeader {
+    heavy_atoms: Vec<String>,
+    metadata: HashMap<String, String>,
+    name: Option<String>,
+    notes: String,
+    count: usize,
+}
+
+// Mol2 infers elements from names and fills in missing force-field values.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PoseAtom {
+    name: Option<String>,
+    hetero_name: bool,
+    hetero: bool,
+    occupancy: Option<f32>,
+    alt_conformation_id: Option<String>,
+    general_name: Option<String>,
+    explicit_valence: Option<u8>,
+    has_ff_type: bool,
+    has_charge: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PoseHeader {
+    ident: String,
+    comment: Option<String>,
+    metadata: HashMap<String, String>,
+    atoms: Vec<PoseAtom>,
+}
+
+fn invalid_set(message: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message)
+}
+
+impl Mol2ConformerSet {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.heavy_atoms.is_empty() || self.heavy_atoms.contains(&na_seq::Element::Hydrogen) {
+            return Err(invalid_set("Invalid conformer set heavy elements"));
+        }
+
+        for pose in &self.conformers {
+            let heavy = pose
+                .atoms
+                .iter()
+                .map(|a| a.element)
+                .filter(|&el| el != na_seq::Element::Hydrogen);
+            if heavy.ne(self.heavy_atoms.iter().copied()) {
+                return Err(invalid_set("Heavy atoms differ in element or order"));
+            }
+
+            let mut serials = std::collections::HashSet::new();
+            for a in &pose.atoms {
+                if !serials.insert(a.serial_number)
+                    || a.serial_number == u32::MAX
+                    || ![a.posit.x, a.posit.y, a.posit.z]
+                        .iter()
+                        .all(|v| v.is_finite())
+                    || a.partial_charge.is_some_and(|q| !q.is_finite())
+                    || a.force_field_type.as_ref().is_some_and(|name| {
+                        name.is_empty() || name.chars().any(char::is_whitespace)
+                    })
+                {
+                    return Err(invalid_set("Invalid conformer atom"));
+                }
+            }
+            for b in &pose.bonds {
+                if b.atom_0_sn == b.atom_1_sn
+                    || !serials.contains(&b.atom_0_sn)
+                    || !serials.contains(&b.atom_1_sn)
+                {
+                    return Err(invalid_set("Invalid conformer bond"));
+                }
+            }
+            for feature in &pose.pharmacophore_features {
+                if feature.atom_sns.is_empty()
+                    || feature
+                        .atom_sns
+                        .iter()
+                        .any(|&sn| sn == 0 || sn as usize > pose.atoms.len())
+                {
+                    return Err(invalid_set("Invalid conformer pharmacophore atom"));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+        self.validate()?;
+        writeln!(w, "{SET_HEADER}")?;
+        serde_json::to_writer(
+            &mut *w,
+            &SetHeader {
+                heavy_atoms: self.heavy_atoms.iter().map(|el| el.to_letter()).collect(),
+                metadata: self.metadata.clone(),
+                name: self.name.clone(),
+                notes: self.notes.clone(),
+                count: self.conformers.len(),
+            },
+        )?;
+        writeln!(w)?;
+
+        for pose in &self.conformers {
+            let mut record = pose.clone();
+            let header = PoseHeader {
+                ident: std::mem::replace(&mut record.ident, "Conformer".into()),
+                comment: record.comment.take(),
+                metadata: std::mem::take(&mut record.metadata),
+                atoms: record
+                    .atoms
+                    .iter_mut()
+                    .map(|a| PoseAtom {
+                        hetero_name: matches!(a.type_in_res, Some(AtomTypeInRes::Hetero(_))),
+                        hetero: a.hetero,
+                        occupancy: a.occupancy,
+                        alt_conformation_id: a.alt_conformation_id.take(),
+                        name: a.type_in_res.take().map(|v| v.to_string()),
+                        general_name: a.type_in_res_general.take(),
+                        explicit_valence: a.explicit_valence,
+                        has_ff_type: a.force_field_type.is_some(),
+                        has_charge: a.partial_charge.is_some(),
+                    })
+                    .collect(),
+            };
+            writeln!(w, "{POSE_HEADER}")?;
+            serde_json::to_writer(&mut *w, &header)?;
+            writeln!(w)?;
+            record.write_record(w, true)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn new(text: &str) -> io::Result<Self> {
+        let mut lines = text.lines().peekable();
+        if lines.next() != Some(SET_HEADER) {
+            return Err(invalid_set("Unsupported conformer set header"));
+        }
+
+        let header: SetHeader = serde_json::from_str(lines.next().unwrap_or_default())?;
+        let mut conformers = Vec::new();
+        while let Some(tag) = lines.next() {
+            if tag != POSE_HEADER {
+                return Err(invalid_set("Expected conformer record"));
+            }
+
+            let pose: PoseHeader = serde_json::from_str(lines.next().unwrap_or_default())?;
+            let mut record = String::new();
+            while let Some(line) = lines.next_if(|line| *line != POSE_HEADER) {
+                record.push_str(line);
+                record.push('\n');
+            }
+            let mut rows = record.lines();
+            if rows.next() != Some("@<TRIPOS>MOLECULE") {
+                return Err(invalid_set("Expected Mol2 molecule"));
+            }
+            let counts = rows
+                .nth(1)
+                .unwrap_or_default()
+                .split_whitespace()
+                .take(2)
+                .map(str::parse::<usize>)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| invalid_set("Invalid Mol2 counts"))?;
+            let mut mol = Mol2::parse_record(&record, true)?;
+            if counts != [mol.atoms.len(), mol.bonds.len()] || mol.atoms.len() != pose.atoms.len() {
+                return Err(invalid_set("Conformer atom or bond count mismatch"));
+            }
+
+            for (atom, info) in mol.atoms.iter_mut().zip(pose.atoms) {
+                atom.type_in_res = match info.name {
+                    Some(name) if info.hetero_name => Some(AtomTypeInRes::Hetero(name)),
+                    Some(name) => Some(name.parse()?),
+                    None => None,
+                };
+                atom.hetero = info.hetero;
+                atom.occupancy = info.occupancy;
+                atom.alt_conformation_id = info.alt_conformation_id;
+                atom.type_in_res_general = info.general_name;
+                atom.explicit_valence = info.explicit_valence;
+                if !info.has_ff_type {
+                    atom.force_field_type = None;
+                }
+                if !info.has_charge {
+                    atom.partial_charge = None;
+                }
+            }
+            mol.ident = pose.ident;
+            mol.metadata = pose.metadata;
+            mol.comment = pose.comment;
+            conformers.push(mol);
+        }
+        if conformers.len() != header.count {
+            return Err(invalid_set("Conformer count mismatch"));
+        }
+
+        let set = Self {
+            heavy_atoms: header
+                .heavy_atoms
+                .iter()
+                .map(|s| na_seq::Element::from_letter(s))
+                .collect::<io::Result<_>>()?,
+            metadata: header.metadata,
+            name: header.name,
+            notes: header.notes,
+            conformers,
+        };
+        set.validate()?;
+
+        Ok(set)
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut data = Vec::new();
+        self.write_to(&mut data)?;
+
+        fs::write(path, data)
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        Self::new(&fs::read_to_string(path)?)
+    }
 }
