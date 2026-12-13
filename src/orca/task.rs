@@ -9,7 +9,7 @@ keyword_enum! {
         Gradient => ("Energy and gradient", "EnGrad", "Energy and nuclear gradient at this geometry."),
         Optimize => ("Optimize geometry", "", "Minimize the energy with respect to atom positions."),
         OptFreq => ("Optimize, then frequencies", "", "Optimize, then compute vibrational frequencies to confirm a minimum, and thermochemistry."),
-        TransitionState => ("Transition state search (OptTs Freq)", "OptTS", "Optimize to a first-order saddle point, starting from an exact Hessian, then compute frequencies. Start from a guess near the TS."),
+        TransitionState => ("Transition state search (OptTS NumFreq)", "OptTS", "Optimize to a first-order saddle point, starting from an exact Hessian, then compute frequencies. Start from a guess near the TS."),
         Irc => ("Intrinsic reaction coordinate (IRC)", "IRC", "Follow the downhill path from a transition state. Use its geometry and Hessian."),
         Scan => ("Relaxed surface scan", "", "Step up to 3 bonds, angles, or dihedrals, optimizing everything else at each point."),
         Frequencies => ("Vibrational frequencies", "", "Harmonic frequencies, IR intensities, and thermochemistry at this geometry. Use an optimized geometry."),
